@@ -1,0 +1,224 @@
+"""FastAPI server for the CamEx Fight & Spatial Analytics Backend."""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Optional
+
+from dotenv import load_dotenv
+import torch
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from .chatbot import answer_safety_query
+from .database import JobDatabase
+from .orchestrator import PipelineOrchestrator, sha256_file
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+STORAGE_DIR = BASE_DIR / "storage"
+UPLOADS_DIR = STORAGE_DIR / "uploads"
+VDET_REPO = BASE_DIR / "backend" / "vendor" / "Violence-Detection"
+VDET_CHECKPOINT = BASE_DIR / "models" / "vdet_small.pt"
+YOLO_MODEL = str(BASE_DIR / "models" / "yolov8n.pt")
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+db = JobDatabase(STORAGE_DIR / "jobs.db")
+orchestrator = PipelineOrchestrator(
+    db=db,
+    storage_dir=STORAGE_DIR,
+    vdet_repo=VDET_REPO,
+    vdet_checkpoint=VDET_CHECKPOINT,
+    yolo_model=YOLO_MODEL,
+    device=DEVICE,
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    yield
+
+
+app = FastAPI(title="CamEx Safety Analytics API", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "device": DEVICE,
+        "vdetCheckpoint": VDET_CHECKPOINT.exists(),
+    }
+
+
+@app.get("/api/jobs")
+async def list_jobs():
+    return {"jobs": db.list_jobs()}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+@app.get("/api/results/{job_id}")
+async def get_result(job_id: str):
+    result = db.load_result(job_id)
+    if not result:
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=409, detail=f"Job status is {job['status']}")
+    return result
+
+
+@app.post("/api/analyze")
+async def analyze_video(
+    file: Annotated[UploadFile, File()],
+    feed_id: Annotated[str, Form()] = "CAM-01",
+    use_openai: Annotated[bool, Form()] = True,
+):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Missing filename")
+
+    job_id = uuid.uuid4().hex[:12]
+    dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename).name}"
+    with open(dest, "wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    video_hash = sha256_file(dest)
+    cached = db.find_cached_job(video_hash)
+    if cached:
+        # Remove duplicate upload and reuse cached result
+        dest.unlink(missing_ok=True)
+        return {"jobId": cached["id"], "cached": True, "status": "COMPLETED"}
+
+    db.create_job(
+        job_id=job_id,
+        video_hash=video_hash,
+        filename=file.filename,
+        video_path=str(dest),
+        feed_id=feed_id,
+    )
+    orchestrator.submit(job_id, dest, feed_id=feed_id, use_openai=use_openai)
+    return {"jobId": job_id, "cached": False, "status": "QUEUED"}
+
+
+@app.post("/api/jobs/{job_id}/reanalyze")
+async def reanalyze_job(
+    job_id: str,
+    use_openai: Annotated[bool, Form()] = True,
+):
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    video_path = Path(job["video_path"])
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Source video file no longer exists on disk")
+
+    new_job_id = uuid.uuid4().hex[:12]
+    db.create_job(
+        job_id=new_job_id,
+        video_hash=job["video_hash"],
+        filename=job["filename"],
+        video_path=str(video_path),
+        feed_id=job["feed_id"],
+    )
+    orchestrator.submit(new_job_id, video_path, feed_id=job["feed_id"], use_openai=use_openai)
+    return {"jobId": new_job_id, "status": "QUEUED"}
+
+
+@app.get("/media/{job_id}/video")
+async def stream_video(job_id: str):
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Video not found")
+    playable = STORAGE_DIR / "jobs" / job_id / "playable.mp4"
+    if playable.is_file():
+        return FileResponse(playable, media_type="video/mp4")
+    if not Path(job["video_path"]).exists():
+        raise HTTPException(status_code=404, detail="Video not found")
+    return FileResponse(job["video_path"], media_type="video/mp4")
+
+
+@app.get("/media/{job_id}/{asset_path:path}")
+async def get_job_asset(job_id: str, asset_path: str):
+    target = (STORAGE_DIR / "jobs" / job_id / asset_path).resolve()
+    root = (STORAGE_DIR / "jobs" / job_id).resolve()
+    if not str(target).startswith(str(root)) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return FileResponse(target)
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatRequest(BaseModel):
+    question: str
+    jobId: Optional[str] = None
+    scope: str = "current"
+    history: list[ChatMessage] = []
+
+
+@app.post("/api/chat")
+async def chat_with_results(req: ChatRequest):
+    if not req.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
+    return answer_safety_query(
+        db=db,
+        question=req.question.strip(),
+        job_id=req.jobId,
+        scope=req.scope,
+        history=[m.model_dump() for m in req.history],
+    )
+
+
+@app.websocket("/ws/jobs/{job_id}")
+async def job_progress_ws(websocket: WebSocket, job_id: str):
+    await websocket.accept()
+    job = db.get_job(job_id)
+    if job:
+        await websocket.send_json(
+            {
+                "jobId": job_id,
+                "status": job["status"],
+                "progress": job["progress"],
+                "stage": job["stage_label"],
+            }
+        )
+        if job["status"] in ("COMPLETED", "FAILED"):
+            await websocket.close()
+            return
+
+    loop = asyncio.get_running_loop()
+    q = orchestrator.subscribe(job_id, loop)
+    try:
+        while True:
+            msg = await q.get()
+            await websocket.send_json(msg)
+            if msg["status"] in ("COMPLETED", "FAILED"):
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        orchestrator.unsubscribe(job_id, q)

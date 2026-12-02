@@ -1,0 +1,79 @@
+# CamEx Safety Monitor
+
+A full-stack, scenario-agnostic **School & Campus CCTV Safety Analytics** platform combining local GPU action & spatial tracking (**VideoMAE-S + YOLOv8n + ByteTrack**), **single-call OpenAI Vision** enrichment, an **AI Safety Assistant Chatbot**, and a **SOC Terminal React Dashboard**.
+
+---
+
+## Architecture
+
+```text
+Video Upload (.mp4 / .avi / .mov)
+        │
+        ├──► 1. YOLOv8n + ByteTrack (10 FPS, GPU)
+        │       └── Occupancy timeline, unique tracks, proximity clusters, heatmap.jpg
+        │
+        ├──► 2. VideoMAE-S (vdet_small.pt, GPU)
+        │       └── Spatiotemporal fight & bullying action scoring
+        │
+        ├──► 3. Single-Call OpenAI Vision (gpt-4o-mini, low-detail, max 6 frames)
+        │       └── Classifies FIGHT / BULLYING / CROWD_SURGE / PERSON_DOWN / ALTERCATION
+        │       └── Generates plain-English descriptions & AI Session Debrief
+        │
+        └──► 4. FastAPI + SQLite + WebSocket Orchestrator
+                └── SHA-256 caching, GPU lock, HTTP 206 video seeking, /api/chat RAG
+```
+
+---
+
+## Project Structure
+
+```text
+camex-safety-monitor/
+├── backend/                   # FastAPI API & GPU Orchestrator
+│   ├── app.py                 # REST endpoints, WebSockets, media streaming
+│   ├── orchestrator.py        # GPU semaphore, caching, AVI->H.264 transcoding
+│   ├── action_detector.py     # VideoMAE-S wrapper
+│   ├── spatial_tracker.py     # YOLOv8n + ByteTrack + heatmap generator
+│   ├── vlm_analyzer.py        # 1-call OpenAI Vision + local fallback
+│   ├── chatbot.py             # Telemetry RAG chatbot (/api/chat)
+│   ├── database.py            # SQLite job & cache store
+│   └── vendor/Violence-Detection/
+├── models/                    # Local model weights (vdet_small.pt, yolov8n.pt)
+├── frontend/                  # React 19 + Vite + Tailwind + TypeScript UI
+├── scripts/                   # Convenience startup scripts
+├── storage/                   # Runtime uploads, jobs, SQLite DB (git-ignored)
+├── .env.example               # Environment template
+└── requirements.txt           # Python dependencies
+```
+
+---
+
+## Quick Start
+
+### 1. Environment Setup
+1. Copy `.env.example` to `.env` and add your `OPENAI_API_KEY` (optional — falls back to local rule-based alerts if omitted).
+2. Install Python dependencies (Python 3.10+ with CUDA recommended):
+   ```bash
+   pip install -r requirements.txt
+   ```
+3. Install frontend dependencies:
+   ```bash
+   cd frontend
+   pnpm install
+   ```
+
+### 2. Run Locally
+**Terminal 1 — Backend API (`port 8000`):**
+```powershell
+uvicorn backend.app:app --host 127.0.0.1 --port 8000
+```
+*(Or run `.\scripts\start_backend.ps1` if using `D:\ml_env`)*
+
+**Terminal 2 — Frontend Dashboard (`port 3000`):**
+```powershell
+cd frontend
+pnpm dev --port 3000
+```
+*(Or run `.\scripts\start_frontend.ps1`)*
+
+Open **[http://localhost:3000/](http://localhost:3000/)** in your browser.

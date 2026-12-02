@@ -1,0 +1,31 @@
+# Environment & Secrets (NEVER commit .env to GitHub)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+frontend/.manus-logs/
+node_modules/
+dist/
+
+# Runtime Storage, Uploads & SQLite DB
+storage/*
+!storage/.gitkeep
+*.db
+*.sqlite
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log

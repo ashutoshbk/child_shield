@@ -1,0 +1,19 @@
+# Backend Dependencies (Python 3.10+)
+torch>=2.2
+torchvision>=0.17
+transformers>=4.45
+ultralytics>=8.3
+supervision>=0.25
+lap>=0.5.12
+opencv-python-headless>=4.8
+numpy
+pandas
+scipy
+matplotlib
+imageio-ffmpeg
+openai>=1.40
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart
+python-dotenv
+aiosqlite
