@@ -1,0 +1,25 @@
+name: Version Check
+
+on:
+  pull_request:
+  push:
+    branches-ignore:
+      - main
+
+jobs:
+  semver-consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate SemVer consistency
+        run: python scripts/bump_version.py --check
+
+      - name: Check backend syntax
+        run: python -m compileall backend/app.py backend/_version.py backend/chatbot.py backend/database.py backend/orchestrator.py backend/action_detector.py backend/spatial_tracker.py backend/vlm_analyzer.py

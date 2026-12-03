@@ -43,6 +43,8 @@ camex-safety-monitor/
 ├── scripts/                   # Convenience startup scripts
 ├── storage/                   # Runtime uploads, jobs, SQLite DB (git-ignored)
 ├── .env.example               # Environment template
+├── CHANGELOG.md               # Keep a Changelog release history
+├── VERSION                    # Single source of truth (MAJOR.MINOR.PATCH)
 └── requirements.txt           # Python dependencies
 ```
 
@@ -77,3 +79,24 @@ pnpm dev --port 3000
 *(Or run `.\scripts\start_frontend.ps1`)*
 
 Open **[http://localhost:3000/](http://localhost:3000/)** in your browser.
+
+---
+
+## Versioning & Releases
+
+This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) (`MAJOR.MINOR.PATCH`) and [Keep a Changelog](https://keepachangelog.com/en/1.1.0/):
+
+- **Single source of truth:** [`VERSION`](VERSION) (loaded by `backend/_version.py` for FastAPI & `/api/health`, and kept in sync with `frontend/package.json` and [`CHANGELOG.md`](CHANGELOG.md)).
+- **Version bumps:**
+  - `MAJOR` (`X.0.0`): Incompatible API or pipeline contract changes.
+  - `MINOR` (`0.X.0`): Backward-compatible features or UI/model capabilities.
+  - `PATCH` (`0.0.X`): Backward-compatible bug fixes and maintenance.
+- **Verify consistency:**
+  ```powershell
+  python scripts/bump_version.py --check
+  ```
+- **Bump version (and optionally create a local annotated `vX.Y.Z` tag):**
+  ```powershell
+  python scripts/bump_version.py patch   # or: minor | major | 1.2.3 [--tag]
+  ```
+- **GitHub tags:** Release tags use the `vMAJOR.MINOR.PATCH` format (e.g., `v1.0.0`).

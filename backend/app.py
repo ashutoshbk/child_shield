@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from ._version import __version__
 from .chatbot import answer_safety_query
 from .database import JobDatabase
 from .orchestrator import PipelineOrchestrator, sha256_file
@@ -46,7 +47,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="CamEx Safety Analytics API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="CamEx Safety Analytics API", version=__version__, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -61,6 +62,7 @@ app.add_middleware(
 async def health():
     return {
         "status": "ok",
+        "version": __version__,
         "device": DEVICE,
         "vdetCheckpoint": VDET_CHECKPOINT.exists(),
     }
