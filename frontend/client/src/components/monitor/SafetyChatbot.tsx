@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
-import { useMonitor } from "@/contexts/MonitorContext";
-import { sevStyle } from "@/lib/monitor";
+import { useMonitor, type MonitorData } from "@/contexts/MonitorContext";
+import { fmtClock, sevStyle } from "@/lib/monitor";
 import { Bot, Loader2, MessageSquare, Play, Send, X } from "lucide-react";
 
 interface TimestampJump {
@@ -23,6 +23,60 @@ const QUICK_PROMPTS = [
   "When was it most crowded?",
   "Summarize all incidents",
 ];
+
+function buildLocalChatAnswer(question: string, data: MonitorData): {
+  answer: string;
+  timestamps: TimestampJump[];
+} {
+  const q = question.toLowerCase();
+  const timestamps: TimestampJump[] = [];
+  const lines: string[] = [];
+
+  for (const a of data.alerts) {
+    const cat = (a.category ?? "").toLowerCase();
+    const hay = `${a.headline} ${a.description} ${cat}`.toLowerCase();
+    const match =
+      (q.includes("fight") && (hay.includes("fight") || hay.includes("grappl") || a.severity === "CRITICAL")) ||
+      (q.includes("bully") && (hay.includes("bully") || hay.includes("surround") || hay.includes("corner") || hay.includes("push"))) ||
+      ((q.includes("crowd") || q.includes("surge")) && (hay.includes("crowd") || hay.includes("surge"))) ||
+      (!["fight", "bully", "crowd", "surge", "peak"].some((k) => q.includes(k)));
+    if (match) {
+      timestamps.push({
+        t: a.t,
+        label: `${fmtClock(a.t)} · ${a.category ?? a.severity}`,
+        jobId: data.jobId ?? null,
+        feedId: data.feedId,
+        severity: a.severity,
+      });
+      lines.push(`• [${fmtClock(a.t)}] (${a.severity}): ${a.headline} — ${a.description}`);
+    }
+  }
+
+  if (q.includes("crowd") || q.includes("peak") || q.includes("occupancy")) {
+    const pw = data.kpi.peakWindow;
+    timestamps.push({
+      t: pw.start,
+      label: `${fmtClock(pw.start)} · PEAK (${pw.max})`,
+      jobId: data.jobId ?? null,
+      feedId: data.feedId,
+      severity: "MEDIUM",
+    });
+    lines.push(
+      `• Peak occupancy reached ${pw.max} people between ${fmtClock(pw.start)} and ${fmtClock(pw.end)} (avg ${pw.avg}).`,
+    );
+  }
+
+  if (lines.length === 0) {
+    return {
+      answer: data.insights.headline || "No matching incidents were found in this clip.",
+      timestamps: [],
+    };
+  }
+  return {
+    answer: `From ${data.feedId} analysis:\n${lines.slice(0, 6).join("\n")}`,
+    timestamps: timestamps.slice(0, 6),
+  };
+}
 
 export function SafetyChatbot({ onSeek }: { onSeek: (t: number) => void }) {
   const { activeJobId, selectJob, data } = useMonitor();
@@ -59,8 +113,15 @@ export function SafetyChatbot({ onSeek }: { onSeek: (t: number) => void }) {
           history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
         }),
       });
-      if (!res.ok) {
-        throw new Error(`Chat error (${res.status})`);
+      const isJson =
+        res.ok && (res.headers.get("content-type") || "").includes("application/json");
+      if (!isJson) {
+        const local = buildLocalChatAnswer(q, data);
+        setMessages((prev) => [
+          ...prev,
+          { role: "assistant", content: local.answer, timestamps: local.timestamps },
+        ]);
+        return;
       }
       const body = await res.json();
       setMessages((prev) => [
@@ -71,13 +132,11 @@ export function SafetyChatbot({ onSeek }: { onSeek: (t: number) => void }) {
           timestamps: body.timestamps || [],
         },
       ]);
-    } catch (err) {
+    } catch {
+      const local = buildLocalChatAnswer(q, data);
       setMessages((prev) => [
         ...prev,
-        {
-          role: "assistant",
-          content: err instanceof Error ? err.message : "Could not reach backend.",
-        },
+        { role: "assistant", content: local.answer, timestamps: local.timestamps },
       ]);
     } finally {
       setLoading(false);

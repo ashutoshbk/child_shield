@@ -15,6 +15,7 @@ export function HeatmapPanel() {
     >
       <div className="scanlines relative overflow-hidden rounded border border-border/60">
         <img
+          key={data.heatmap}
           src={data.heatmap}
           alt="Density heatmap"
           className="w-full"

@@ -29,7 +29,8 @@ STORAGE_DIR = BASE_DIR / "storage"
 UPLOADS_DIR = STORAGE_DIR / "uploads"
 VDET_REPO = BASE_DIR / "backend" / "vendor" / "Violence-Detection"
 VDET_CHECKPOINT = BASE_DIR / "models" / "vdet_small.pt"
-YOLO_MODEL = str(BASE_DIR / "models" / "yolov8n.pt")
+_POSE_MODEL = BASE_DIR / "models" / "yolov8n-pose.pt"
+YOLO_MODEL = str(_POSE_MODEL if _POSE_MODEL.exists() else BASE_DIR / "models" / "yolov8n.pt")
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 db = JobDatabase(STORAGE_DIR / "jobs.db")
@@ -224,7 +225,7 @@ async def get_job_asset(job_id: str, asset_path: str):
     root = (STORAGE_DIR / "jobs" / job_id).resolve()
     if not str(target).startswith(str(root)) or not target.is_file():
         raise HTTPException(status_code=404, detail="Asset not found")
-    return FileResponse(target)
+    return FileResponse(target, headers={"Cache-Control": "no-cache, must-revalidate"})
 
 
 class ChatMessage(BaseModel):

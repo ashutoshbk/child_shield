@@ -20,16 +20,16 @@ export function StatusBar({
       <div className="container flex h-14 items-center gap-4">
         <div className="flex items-center gap-3">
           <img
-            src="/manus-storage/sentrycorr_logo_a6711b79.png"
-            alt="SentryCorr"
-            className="h-8 w-8"
+            src="/dezzex-logo.png"
+            alt="Dezzex"
+            className="h-6 w-auto object-contain"
           />
-          <div className="leading-none">
-            <div className="font-mono text-sm font-700 tracking-[0.12em] text-foreground">
-              SENTRY<span className="text-primary">CORR</span>
+          <div className="hidden border-l border-border pl-3 leading-none sm:block">
+            <div className="font-mono text-[11px] font-700 uppercase tracking-[0.2em] text-foreground">
+              Safety Monitor
             </div>
-            <div className="mt-1 hidden font-mono text-[10px] uppercase tracking-[0.22em] text-muted-foreground sm:block">
-              Corridor Safety Monitor
+            <div className="mt-1 font-mono text-[9px] uppercase tracking-[0.2em] text-muted-foreground">
+              Campus CCTV Analytics
             </div>
           </div>
         </div>

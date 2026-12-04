@@ -117,7 +117,7 @@ export function VideoLibraryDialog({
         </div>
 
         <div className="max-h-[60vh] overflow-y-auto pr-1">
-          {!backendOnline ? (
+          {!backendOnline && completedJobs.length === 0 ? (
             <div className="rounded-md border border-border bg-background/40 p-8 text-center font-mono text-xs text-muted-foreground">
               Backend API is offline. Start the FastAPI server on port 8000 to browse analyzed videos.
             </div>

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-05
+
+### Added
+- Switched spatial tracking to `models/yolov8n-pose.pt` for aggressive wrist/arm (`POSE_STRIKE`) and horizontal posture (`PERSON_DOWN`) signals with tight action ROIs.
+- Added ByteTrack trajectory dynamics (`ENCIRCLEMENT` & `RUSH` detection) on CPU in `SpatialTracker` with unified `_IntervalTracker` grouping.
+- Added pre-incident buildup context frames (`pre_incident`), 2x2 temporal+zoom VLM keyframe strips, and `actionTimeline` risk overlay + auto-scaled Y-axis in `OccupancyChart`.
+- Added chronological `Time | Severity` sorting in `IncidentLog`, specific `actionLabel` sub-labels, updated Dezzex branding/assets, and Video Library + chat UX refinements.
+
+### Changed
+- Fused `poseEvents` and `trackEvents` spatial cues + prioritized ROIs directly into overlapping VideoMAE candidates and forwarded `spatial_cues` telemetry to `gpt-6-luna`.
+- Enhanced foot-density heatmap rendering (`cool-blue -> warm-amber`) and added `Cache-Control: no-cache` headers on media routes.
+
 ## [1.1.0] - 2026-12-04
 
 ### Added

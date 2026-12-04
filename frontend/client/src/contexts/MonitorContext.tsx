@@ -39,6 +39,7 @@ export interface MonitorData {
     thumb: string;
   }[];
   occupancy: { t: number; count: number }[];
+  actionTimeline?: { t: number[]; p: number[] };
   events: { t: number; type: string; zone: string; count: number | null; dwell: number | null }[];
   kpi: {
     avgOccupancy: number;
@@ -96,31 +97,62 @@ export function MonitorProvider({ children }: { children: React.ReactNode }) {
   const [stageLabel, setStageLabel] = useState("");
 
   const selectJob = useCallback(async (jobId: string) => {
-    const res = await fetch(`/api/results/${jobId}`);
-    if (!res.ok) {
+    let res = await fetch(`/api/results/${jobId}`);
+    const isJson = (r: Response) =>
+      r.ok && (r.headers.get("content-type") || "").includes("application/json");
+    if (!isJson(res)) {
+      res = await fetch(`/beacon-data/results/${jobId}.json`);
+    }
+    if (!isJson(res)) {
       throw new Error(`Failed to load job ${jobId}`);
     }
     const payload = (await res.json()) as MonitorData;
+    if (payload.heatmap?.startsWith("/media/")) {
+      const sep = payload.heatmap.includes("?") ? "&" : "?";
+      payload.heatmap = `${payload.heatmap}${sep}t=${Date.now()}`;
+    }
     setData(payload);
     setActiveJobId(jobId);
   }, []);
 
   const refreshJobs = useCallback(async () => {
+    const isJson = (r: Response) =>
+      r.ok && (r.headers.get("content-type") || "").includes("application/json");
     try {
       const res = await fetch("/api/jobs");
-      if (!res.ok) return;
-      const body = await res.json();
-      const list = (body.jobs ?? []) as JobSummary[];
-      setJobs(list);
-      setBackendOnline(true);
-      if (!activeJobId) {
-        const firstDone = list.find((j) => j.status === "COMPLETED");
-        if (firstDone) {
-          await selectJob(firstDone.id);
+      if (isJson(res)) {
+        const body = await res.json();
+        const list = (body.jobs ?? []) as JobSummary[];
+        setJobs(list);
+        setBackendOnline(true);
+        if (!activeJobId) {
+          const firstDone = list.find((j) => j.status === "COMPLETED");
+          if (firstDone) {
+            await selectJob(firstDone.id);
+          }
+        }
+        return;
+      }
+    } catch {
+      /* fall through to static beacon snapshot */
+    }
+
+    setBackendOnline(false);
+    try {
+      const staticRes = await fetch("/beacon-data/jobs.json");
+      if (isJson(staticRes)) {
+        const body = await staticRes.json();
+        const list = (body.jobs ?? []) as JobSummary[];
+        setJobs(list);
+        if (!activeJobId) {
+          const firstDone = list.find((j) => j.status === "COMPLETED");
+          if (firstDone) {
+            await selectJob(firstDone.id);
+          }
         }
       }
     } catch {
-      setBackendOnline(false);
+      /* keep default DATA */
     }
   }, [activeJobId, selectJob]);
 

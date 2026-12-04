@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
 from .action_detector import ActionDetector
 from .database import JobDatabase
 from .spatial_tracker import SpatialTracker
-from .vlm_analyzer import analyze_with_single_openai_call, extract_alert_keyframes
+from .vlm_analyzer import analyze_video_with_vlm
 
 
 def sha256_file(path: Path) -> str:
@@ -136,16 +136,17 @@ class PipelineOrchestrator:
                     action = self._get_action().analyze(video_path, on_threshold=0.45)
                     candidates = self._merge_candidates(action, spatial)
 
-            # Stage 2: Extract max 10 visually distinct keyframes & 1-call OpenAI (with local fallback)
-            self._emit_progress(job_id, "RUNNING", 80, "Extracting distinct alert keyframes...")
-            keyframes = extract_alert_keyframes(video_path, candidates, thumbs_dir, max_frames=10)
-
-            if use_openai:
-                self._emit_progress(job_id, "RUNNING", 90, "Analyzing keyframes with OpenAI (1-call)...")
-                vlm = analyze_with_single_openai_call(keyframes, spatial, action)
-            else:
-                from .vlm_analyzer import _local_fallback
-                vlm = _local_fallback(candidates, keyframes, spatial, action)
+            # Stage 2: Extract distinct 2x2 temporal+zoom strips & analyze (chunked for >3m clips)
+            self._emit_progress(job_id, "RUNNING", 85, "Extracting 2x2 zoom keyframes & analyzing with OpenAI...")
+            vlm = analyze_video_with_vlm(
+                video_path,
+                candidates,
+                thumbs_dir,
+                spatial,
+                action,
+                use_openai=use_openai,
+                max_frames=10,
+            )
 
             # Assemble exact CamEx DATA schema
             result = self._build_camex_payload(
@@ -173,12 +174,47 @@ class PipelineOrchestrator:
             self.db.update_job(job_id, status="FAILED", error=str(e))
 
     @staticmethod
+    def _local_action_score(
+        timeline: dict[str, Any],
+        t_sec: float,
+        fallback: float,
+        radius: float = 1.5,
+    ) -> float:
+        """Return max VideoMAE probability near t_sec so sub-samples reflect local intensity."""
+        ts = timeline.get("t") or []
+        ps = timeline.get("p") or []
+        nearby = [float(p) for t, p in zip(ts, ps) if abs(float(t) - t_sec) <= radius]
+        return round(max(nearby), 3) if nearby else round(fallback, 3)
+
+    @staticmethod
     def _merge_candidates(action: dict[str, Any], spatial: dict[str, Any]) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
-        for ev in action.get("events", []):
+        timeline = action.get("timeline", {})
+        action_events = action.get("events", [])
+
+        # Include 1-2 pre-incident context frames before the first VideoMAE spike for buildup visibility
+        if action_events:
+            first_start = min(float(ev["start"]) for ev in action_events)
+            pre_offsets = [4.0, 1.5] if first_start >= 4.5 else ([1.5] if first_start >= 2.0 else [])
+            for off in pre_offsets:
+                t_pre = max(0.5, round(first_start - off, 2))
+                if not any(abs(c["t"] - t_pre) < 1.5 for c in candidates):
+                    candidates.append(
+                        {
+                            "t": t_pre,
+                            "start": max(0.0, round(t_pre - 1.5, 2)),
+                            "end": round(t_pre + 1.5, 2),
+                            "score": PipelineOrchestrator._local_action_score(timeline, t_pre, 0.25),
+                            "source": "pre_incident",
+                            "detail_order": 0,
+                            "zone": "Primary view",
+                        }
+                    )
+
+        for ev in action_events:
             ev_start = float(ev["start"])
             ev_end = float(ev["end"])
-            score = float(ev.get("peak", ev.get("score", 0.7)))
+            peak_score = float(ev.get("peak", ev.get("score", 0.7)))
             dur = ev_end - ev_start
             t_mid = round((ev_start + ev_end) / 2.0, 2)
 
@@ -189,7 +225,7 @@ class PipelineOrchestrator:
                         "t": t_mid,
                         "start": max(ev_start, round(t_mid - 2.5, 2)),
                         "end": min(ev_end, round(t_mid + 2.5, 2)),
-                        "score": score,
+                        "score": PipelineOrchestrator._local_action_score(timeline, t_mid, peak_score),
                         "source": "videomae",
                         "detail_order": 0,
                         "zone": "Primary view",
@@ -205,7 +241,7 @@ class PipelineOrchestrator:
                                 "t": t_cur,
                                 "start": max(ev_start, round(t_cur - 2.5, 2)),
                                 "end": min(ev_end, round(t_cur + 2.5, 2)),
-                                "score": score,
+                                "score": PipelineOrchestrator._local_action_score(timeline, t_cur, peak_score),
                                 "source": "videomae_detail",
                                 "detail_order": detail_idx,
                                 "zone": "Primary view",
@@ -219,7 +255,7 @@ class PipelineOrchestrator:
                         "t": t_mid,
                         "start": ev_start,
                         "end": ev_end,
-                        "score": score,
+                        "score": PipelineOrchestrator._local_action_score(timeline, t_mid, peak_score),
                         "source": "videomae",
                         "detail_order": 0,
                         "zone": "Primary view",
@@ -281,6 +317,53 @@ class PipelineOrchestrator:
                         "zone": "Primary view",
                     }
                 )
+        # Fuse YOLO-Pose and ByteTrack (encirclement/rush) cues + tight ROIs into
+        # overlapping candidates, or add standalone candidates when no spike overlaps.
+        cue_sources = [
+            ("pose", pe, 0.82 if pe.get("type") == "POSE_STRIKE" else 0.78, 3)
+            for pe in spatial.get("poseEvents", [])
+        ] + [
+            ("track", te, 0.72 if te.get("type") == "ENCIRCLEMENT" else 0.68, 2)
+            for te in spatial.get("trackEvents", [])
+        ]
+        for src_kind, ev, fallback_score, roi_rank in cue_sources:
+            t_mid = round((ev["start"] + ev["end"]) / 2.0, 2)
+            ev_type = str(ev.get("type", src_kind.upper()))
+            matched = False
+            for c in candidates:
+                if abs(c["t"] - t_mid) <= 2.5 or (ev["start"] - 1.0 <= c["t"] <= ev["end"] + 1.0):
+                    matched = True
+                    cues = c.setdefault("cues", [])
+                    if ev_type not in cues:
+                        cues.append(ev_type)
+                    if ev.get("roi") and (not c.get("roi") or c.get("_roi_rank", 0) < roi_rank):
+                        c["roi"] = ev["roi"]
+                        c["_roi_rank"] = roi_rank
+                    if ev.get("zone") and c.get("zone") == "Primary view":
+                        c["zone"] = ev["zone"]
+            if not matched:
+                candidates.append(
+                    {
+                        "t": t_mid,
+                        "start": ev["start"],
+                        "end": ev["end"],
+                        "score": fallback_score,
+                        "source": src_kind,
+                        "zone": ev.get("zone", "Primary view"),
+                        "roi": ev.get("roi"),
+                        "cues": [ev_type],
+                        "_roi_rank": roi_rank,
+                    }
+                )
+        # Attach per-second active ROI to any candidate that lacks an explicit ROI
+        roi_by_sec = spatial.get("roiBySec", {})
+        for c in candidates:
+            c.pop("_roi_rank", None)
+            if not c.get("roi"):
+                sec_key = int(c["t"])
+                roi = roi_by_sec.get(sec_key) or roi_by_sec.get(str(sec_key))
+                if roi:
+                    c["roi"] = roi
         candidates.sort(key=lambda c: c["t"])
         return candidates
 

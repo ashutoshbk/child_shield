@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import base64
+import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import cv2
 import numpy as np
@@ -26,7 +27,10 @@ def _resize_and_encode(frame: np.ndarray, max_side: int = 512) -> str:
 
 _SOURCE_PRIORITY = {
     "videomae": 6,
+    "pose": 5,
+    "track": 5,
     "videomae_close": 5,
+    "pre_incident": 4,
     "cluster": 4,
     "surge": 3,
     "videomae_detail": 2,
@@ -65,10 +69,9 @@ def _snap_to_peak_motion(
     radius: float = 1.5,
     step: float = 0.5,
 ) -> float:
-    """For high-action candidates, pick the timestamp in [t-radius, t+radius] with peak local motion."""
+    """Pick the timestamp in [t-radius, t+radius] balancing peak local motion and frame sharpness."""
     duration = total_frames / fps
-    best_t = t_center
-    best_score = -1.0
+    samples: list[tuple[float, float, float]] = []
     t = max(0.4, t_center - radius)
     limit = min(duration - 0.1, t_center + radius)
     while t <= limit:
@@ -83,11 +86,107 @@ def _snap_to_peak_motion(
             g2 = cv2.cvtColor(cv2.resize(f2, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
             diff = cv2.absdiff(g1, g2)
             block_max = float(np.max(diff.reshape(3, 30, 5, 32).mean(axis=(1, 3))))
-            if block_max > best_score:
-                best_score = block_max
-                best_t = round(t, 2)
+            g2_hi = cv2.cvtColor(cv2.resize(f2, (320, 180), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(g2_hi, cv2.CV_64F).var())
+            samples.append((round(t, 2), block_max, sharpness))
         t += step
-    return best_t
+
+    if not samples:
+        return t_center
+
+    med_sharp = float(np.median([s[2] for s in samples]))
+    filtered = [s for s in samples if s[2] >= 0.45 * med_sharp] or samples
+    max_motion = max(s[1] for s in filtered) or 1.0
+    max_sharp = max(s[2] for s in filtered) or 1.0
+    best = max(
+        filtered,
+        key=lambda s: 0.75 * (s[1] / max_motion) + 0.25 * (s[2] / max_sharp),
+    )
+    return best[0]
+
+
+def _resolve_action_roi(
+    item: dict[str, Any],
+    cap: cv2.VideoCapture,
+    frame_t: np.ndarray,
+    t: float,
+    fps: float,
+    total_frames: int,
+) -> tuple[float, float, float, float]:
+    """Return a normalized [x1, y1, x2, y2] ROI from spatial tracking or fallback motion diff."""
+    roi = item.get("roi")
+    if isinstance(roi, (list, tuple)) and len(roi) == 4:
+        x1, y1, x2, y2 = (float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3]))
+        if x2 - x1 >= 0.15 and y2 - y1 >= 0.15:
+            return (max(0.0, x1), max(0.0, y1), min(1.0, x2), min(1.0, y2))
+
+    # Fallback: locate dominant motion cluster against frame 0.4s earlier
+    prev_idx = int(np.clip((t - 0.4) * fps, 0, total_frames - 1))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, prev_idx)
+    ok_prev, f_prev = cap.read()
+    if ok_prev and f_prev is not None:
+        g_cur = cv2.cvtColor(cv2.resize(frame_t, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        g_prv = cv2.cvtColor(cv2.resize(f_prev, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        mask = cv2.absdiff(g_cur, g_prv) > 22
+        ys, xs = np.where(mask)
+        if len(xs) >= 40:
+            x1, x2 = float(np.percentile(xs, 10)) / 160.0, float(np.percentile(xs, 90)) / 160.0
+            y1, y2 = float(np.percentile(ys, 10)) / 90.0, float(np.percentile(ys, 90)) / 90.0
+            side = min(1.0, max(0.42, (x2 - x1) * 1.4, (y2 - y1) * 1.4))
+            cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            nx1 = max(0.0, min(1.0 - side, cx - side / 2.0))
+            ny1 = max(0.0, min(1.0 - side, cy - side / 2.0))
+            return (round(nx1, 3), round(ny1, 3), round(min(1.0, nx1 + side), 3), round(min(1.0, ny1 + side), 3))
+
+    return (0.12, 0.12, 0.88, 0.88)
+
+
+def _stamp_panel(panel: np.ndarray, label: str) -> np.ndarray:
+    """Draw a compact dark label pill in the top-left corner of a strip panel."""
+    out = panel.copy()
+    cv2.rectangle(out, (6, 6), (6 + max(64, len(label) * 9 + 12), 28), (15, 18, 24), -1)
+    cv2.putText(out, label, (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 242, 250), 1, cv2.LINE_AA)
+    return out
+
+
+def _build_vlm_strip(
+    cap: cv2.VideoCapture,
+    t: float,
+    fps: float,
+    total_frames: int,
+    frame_t: np.ndarray,
+    roi: tuple[float, float, float, float],
+) -> np.ndarray:
+    """Build a 1024x576 2x2 grid: [FULL t, ZOOM t-0.4s, ZOOM t, ZOOM t+0.4s]."""
+    cw, ch = 512, 288
+    duration = total_frames / fps
+    h, w = frame_t.shape[:2]
+
+    def _read_frame(ts: float) -> np.ndarray:
+        if abs(ts - t) < 1e-3:
+            return frame_t
+        idx = int(np.clip(ts * fps, 0, total_frames - 1))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, f = cap.read()
+        return f if ok and f is not None else frame_t
+
+    rx1 = int(np.clip(roi[0] * w, 0, max(0, w - 2)))
+    ry1 = int(np.clip(roi[1] * h, 0, max(0, h - 2)))
+    rx2 = int(np.clip(roi[2] * w, rx1 + 2, w))
+    ry2 = int(np.clip(roi[3] * h, ry1 + 2, h))
+
+    def _crop_zoom(src: np.ndarray) -> np.ndarray:
+        crop = src[ry1:ry2, rx1:rx2]
+        return cv2.resize(crop, (cw, ch), interpolation=cv2.INTER_AREA)
+
+    full_vis = frame_t.copy()
+    cv2.rectangle(full_vis, (rx1, ry1), (rx2, ry2), (240, 210, 40), 3)
+    tl = _stamp_panel(cv2.resize(full_vis, (cw, ch), interpolation=cv2.INTER_AREA), f"FULL {t:.1f}s")
+    tr = _stamp_panel(_crop_zoom(_read_frame(max(0.0, t - 0.4))), "ZOOM -0.4s")
+    bl = _stamp_panel(_crop_zoom(frame_t), "ZOOM 0.0s")
+    br = _stamp_panel(_crop_zoom(_read_frame(min(duration, t + 0.4))), "ZOOM +0.4s")
+
+    return np.vstack([np.hstack([tl, tr]), np.hstack([bl, br])])
 
 
 def extract_alert_keyframes(
@@ -95,30 +194,34 @@ def extract_alert_keyframes(
     candidates: list[dict[str, Any]],
     thumbs_dir: Path,
     max_frames: int = 10,
+    thumb_prefix: str = "alert",
+    time_bounds: Optional[tuple[float, float]] = None,
 ) -> list[dict[str, Any]]:
-    """Extract up to max_frames visually distinct peak frames from prioritized candidates."""
+    """Extract up to max_frames visually distinct 2x2 temporal+zoom keyframes from candidates."""
     thumbs_dir.mkdir(parents=True, exist_ok=True)
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     duration = total / fps
+    win_start, win_end = time_bounds if time_bounds is not None else (0.0, duration)
+    win_dur = max(0.5, win_end - win_start)
 
     pool = list(candidates)
     if not pool:
-        count = max(2, min(max_frames, int(max(2, duration // 2))))
+        count = max(2, min(max_frames, int(max(2, win_dur // 2))))
         pool = [
             {
-                "t": round(duration * (i + 0.5) / count, 2),
+                "t": round(win_start + win_dur * (i + 0.5) / count, 2),
                 "source": "scene",
                 "score": 0.0,
                 "zone": "Primary view",
             }
             for i in range(count)
         ]
-    elif len(pool) < max_frames and duration >= 3.0:
+    elif len(pool) < max_frames and win_dur >= 3.0:
         # Add evenly-spaced fallback timestamps so visual dedup can still deliver up to max_frames distinct views
         for i in range(max_frames):
-            t_fill = round(duration * (i + 0.5) / max_frames, 2)
+            t_fill = round(win_start + win_dur * (i + 0.5) / max_frames, 2)
             if not any(abs(float(c["t"]) - t_fill) < 2.0 for c in pool):
                 pool.append(
                     {
@@ -146,7 +249,7 @@ def extract_alert_keyframes(
         if len(kept) >= max_frames:
             break
         t = float(item["t"])
-        if str(item.get("source", "")).startswith("videomae") and float(item.get("score", 0.0)) >= 0.80:
+        if str(item.get("source", "")).startswith(("videomae", "pose", "track")) and float(item.get("score", 0.0)) >= 0.68:
             t = _snap_to_peak_motion(cap, t, fps, total)
         frame_idx = int(np.clip(t * fps, 0, total - 1))
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
@@ -161,27 +264,29 @@ def extract_alert_keyframes(
         kept_sigs.append(sig)
         kept.append(({**item, "t": t}, frame))
 
-    cap.release()
-
     # Sort chronologically so VLM timeline & UI alerts appear in time order
     kept.sort(key=lambda pair: float(pair[0]["t"]))
 
     extracted: list[dict[str, Any]] = []
     for idx, (item, frame) in enumerate(kept):
         t = float(item["t"])
-        thumb_name = f"alert_{idx}_{int(t * 10)}.jpg"
+        thumb_name = f"{thumb_prefix}_{idx}_{int(t * 10)}.jpg"
         thumb_path = thumbs_dir / thumb_name
         cv2.imwrite(str(thumb_path), frame)
+
+        roi = _resolve_action_roi(item, cap, frame, t, fps, total)
+        strip = _build_vlm_strip(cap, t, fps, total, frame, roi)
 
         extracted.append(
             {
                 **item,
                 "idx": idx,
                 "thumb_name": thumb_name,
-                "b64": _resize_and_encode(frame, max_side=768),
+                "b64": _resize_and_encode(strip, max_side=1024),
             }
         )
 
+    cap.release()
     return extracted
 
 
@@ -222,6 +327,7 @@ def _deduplicate_alerts(
             dt = float(alert["t"]) - float(prev["t"])
             same_cat = alert.get("category") == prev.get("category")
             is_adjacent_surge = same_cat and alert.get("category") == "CROWD_SURGE" and dt <= surge_gap_sec
+            is_close_same_cat = same_cat and dt <= 4.5
             if not is_adjacent_surge and dt > gap_sec:
                 continue
             prev_tokens = _headline_tokens(prev.get("headline", ""))
@@ -230,7 +336,7 @@ def _deduplicate_alerts(
                 if cur_tokens and prev_tokens
                 else 0.0
             )
-            if is_adjacent_surge or (same_cat and overlap >= 0.35) or overlap >= 0.55:
+            if is_adjacent_surge or is_close_same_cat or (same_cat and overlap >= 0.35) or overlap >= 0.55:
                 merged_idx = i
                 break
 
@@ -247,7 +353,7 @@ def _deduplicate_alerts(
                     "start": min(float(prev_win["start"]), float(win["start"])),
                     "end": max(float(prev_win["end"]), float(win["end"])),
                     "severity": alert["severity"],
-                    "label": alert["headline"].upper(),
+                    "label": win.get("label") or alert["headline"].upper(),
                 }
             else:
                 prev_win["end"] = max(float(prev_win["end"]), float(win["end"]))
@@ -273,6 +379,8 @@ def _local_fallback(
         if kf.get("source") in ("scene", "scene_fill"):
             continue
         score = float(kf.get("score", 0.0))
+        if kf.get("source") == "pre_incident" and score < 0.30:
+            continue
         severity = "CRITICAL" if score >= 0.75 else "HIGH" if score >= 0.55 else "MEDIUM"
         category = (
             "FIGHT"
@@ -372,7 +480,11 @@ def analyze_with_single_openai_call(
         dur = spatial["duration"]
 
         frame_lines = "\n".join(
-            f"- Image {i}: t={kf['t']:.1f}s, action_score={kf.get('score', 0):.2f}, approx_zone={kf.get('zone', 'Primary view')}"
+            (
+                f"- Image {i}: t={kf['t']:.1f}s, source={kf.get('source', 'videomae')}, "
+                f"action_score={kf.get('score', 0):.2f}, approx_zone={kf.get('zone', 'Primary view')}"
+                + (f", spatial_cues={','.join(kf['cues'])}" if kf.get("cues") else "")
+            )
             for i, kf in enumerate(keyframes)
         )
 
@@ -389,6 +501,10 @@ def analyze_with_single_openai_call(
         prompt = (
             "You are a school/college safety AI analyzing CCTV keyframes from ANY campus area "
             "(corridor, cafeteria, classroom, playground, or gate).\n"
+            "IMPORTANT IMAGE FORMAT: Each Image is a 2x2 temporal+zoom strip:\n"
+            "  - Top-Left (`FULL`): Full camera view at `t` with a cyan box marking the active/crowded zone.\n"
+            "  - Top-Right (`ZOOM -0.4s`), Bottom-Left (`ZOOM 0.0s`), Bottom-Right (`ZOOM +0.4s`): Zoomed-in 0.8s motion sequence of that active zone.\n"
+            "Use the 3 zoomed frames together to spot punching, grabbing, headlocking, shoving, pushing against walls, or falls, and distinguish real aggression from calm walking or friendly play.\n"
             f"Clip duration: {dur:.1f}s. Unique people tracked: {kpi['uniquePeople']} "
             f"(transit: {kpi['transitTracks']}, lingering: {kpi['lingeringTracks']}). "
             f"Occupancy avg={kpi['avgOccupancy']}, min={kpi['minOccupancy']}, peak={kpi['peakOccupancy']} "
@@ -397,22 +513,23 @@ def analyze_with_single_openai_call(
             f"Candidate keyframes:\n{frame_lines}\n\n"
             "Instructions:\n"
             "1. Identify `sceneType` (e.g., 'school corridor', 'cafeteria', 'playground', 'classroom', 'entrance gate').\n"
-            "2. Judge each candidate image carefully according to the scene (sitting in a cafeteria/classroom or playing sport on a playground is normal unless someone is striking, pinning, or bullying).\n"
-            "3. Inspect all candidate images and select **5 to 7 genuinely distinct alerts** when multiple incidents/phases occur (never collapse an active multi-phase clip into only 1–2 alerts, and NEVER emit reworded duplicates of the exact same stationary crowding).\n"
-            "   Each selected alert must represent a distinct **action, escalation, or phase**—for example: initial surrounding/cornering, physical shoving/pushing, pinning against a wall, grappling/fighting, student knocked down or seated defensively, crowd surge blocking a doorway/stairs, or a renewed flare-up after a lull.\n"
-            "   Skip truly calm frames and skip consecutive frames that only show the exact same posture/crowd with no new action.\n"
-            "4. Classify each alert into an explicit `category`: `FIGHT` (hitting, punching, kicking, headlocking, grappling, swinging arms, physical shoving), `BULLYING` (surrounding, cornering, pressing a student against a wall/stairs, pushing, tripping, intimidation, taking belongings), `CROWD_SURGE` (ONLY pure crowd bottleneck with no targeted victim or physical contact), `PERSON_DOWN` (fallen, seated defensively, or injured student), or `ALTERCATION` (heated confrontation/grabbing).\n"
-            "   IMPORTANT: When `action_score >= 0.85`, inspect the ENTIRE group closely—including students near walls, doorways, or behind foreground onlookers—for punching, headlocking, raised arms, grappling, or pinning; classify as `FIGHT` whenever grappling/punching/headlocking is visible, or `BULLYING` when a student is cornered/surrounded against a wall. If `action_score >= 0.95`, do NOT classify as `CROWD_SURGE` whenever any physical contact, grappling, or pushing is present.\n"
-            "5. Assign `severity` strictly using these rules:\n"
-            "   - `CRITICAL`: Any active physical fight, grappling, hitting, kicking, pushing someone against a wall/floor, OR any physical altercation where `action_score >= 0.90`.\n"
-            "   - `HIGH`: Active bullying (cornering, surrounding, intimidation, shoving) or `action_score >= 0.70`.\n"
-            "   - `MEDIUM`: Non-violent crowding, minor disturbance, or someone seated/fallen without active aggression.\n"
-            "6. Write headlines and descriptions in SIMPLE, CLEAR, PLAIN ENGLISH so any school staff member understands immediately what happened (avoid vague phrases like 'Potential Altercation Detected' or 'tense interaction'). Always refer to people as 'student' or 'students' (never 'peer' or 'individual'). Give each alert a distinct, specific headline (e.g. 'Students cornering a student near stairs', 'Two students pushing and grabbing', 'Dense crowd blocking hallway').\n"
+            "2. Judge each candidate 2x2 strip carefully according to the scene (sitting in a cafeteria/classroom or playing sport on a playground is normal unless someone is striking, pinning, or bullying).\n"
+            "3. Inspect all candidate strips across the ENTIRE timeline—including early buildup (`pre_incident` / first 15s), mid-clip escalations, and peak moments—and select **5 to 7 genuinely distinct alerts** when multiple incidents/phases occur. Never drop the opening confrontation if early frames show a concern, and NEVER emit reworded duplicates of the exact same stationary crowding.\n"
+            "   Each selected alert must represent a distinct **action, escalation, or phase**—for example: verbal confrontation, collar/shirt grab, shove against wall, cornering/surrounding, physical grappling/fighting, student knocked down, or crowd bottleneck.\n"
+            "   Skip truly calm frames and skip consecutive strips within ~4s showing the exact same posture.\n"
+            "4. Classify each alert into an explicit `category`: `FIGHT` (hitting, punching, kicking, headlocking, grappling, swinging arms), `BULLYING` (surrounding, cornering, pressing a student against a wall/stairs, intimidation, taking belongings), `CROWD_SURGE` (pure crowd bottleneck with no targeted victim or physical contact), `PERSON_DOWN` (fallen, seated defensively, or injured student), or `ALTERCATION` (verbal confrontation, collar grab, or isolated shove).\n"
+            "   Also provide a crisp 1–3 word `actionLabel` in UPPERCASE describing the specific behavior (e.g., `CONFRONTATION`, `COLLAR GRAB`, `WALL SHOVE`, `CORNERING`, `PHYSICAL GRAPPLING`, `CROWD SURGE`, `PERSON DOWN`).\n"
+            "   IMPORTANT: When `action_score >= 0.85`, `source=pose`, `source=track`, or `spatial_cues` includes `POSE_STRIKE`, `PERSON_DOWN`, `ENCIRCLEMENT`, or `RUSH`, inspect the 3 zoomed panels closely for punching, headlocking, raised arms, grappling, cornering/surrounding, sudden charging, or a fallen student.\n"
+            "5. Assign `severity` proportionally to show natural escalation (do NOT mark everything `CRITICAL`):\n"
+            "   - `CRITICAL`: Only active physical fighting, punching, grappling, headlocking, severe multi-student cornering/pinning against a wall, or `PERSON_DOWN` from violence.\n"
+            "   - `HIGH`: Collar grabs, isolated shoves, active bullying/intimidation without sustained brawling, or dense crowd bottlenecks blocking exits.\n"
+            "   - `MEDIUM`: Early verbal confrontation, tense posturing (`pre_incident`), non-violent crowding, or a student seated/fallen without active aggression.\n"
+            "6. Write headlines and descriptions in SIMPLE, CLEAR, PLAIN ENGLISH so any school staff member understands immediately what happened (avoid vague phrases like 'Potential Altercation Detected'). Always refer to people as 'student' or 'students' (never 'peer' or 'individual'). Give each alert a distinct, specific headline.\n"
             "7. Output strict JSON with this exact structure:\n"
             "{\n"
             '  "sceneType": "string",\n'
             '  "alerts": [\n'
-            '    {"imageIndex": 0, "category": "FIGHT|BULLYING|CROWD_SURGE|PERSON_DOWN|ALTERCATION", "severity": "CRITICAL|HIGH|MEDIUM", "zone": "short location", "headline": "4-6 word specific plain-English title", "description": "1-2 short, simple sentences describing who is doing what (e.g. Several students surround one student near the stairs while others watch. Requires human verification.)"}\n'
+            '    {"imageIndex": 0, "category": "FIGHT|BULLYING|CROWD_SURGE|PERSON_DOWN|ALTERCATION", "actionLabel": "SHORT SUB-LABEL", "severity": "CRITICAL|HIGH|MEDIUM", "zone": "short location", "headline": "4-6 word specific plain-English title", "description": "1-2 short, simple sentences describing who is doing what. Requires human verification."}\n'
             "  ],\n"
             '  "insights": {\n'
             '    "headline": "1 detailed summary sentence with peak count and time window",\n'
@@ -458,13 +575,17 @@ def analyze_with_single_openai_call(
             if cat not in ("FIGHT", "BULLYING", "CROWD_SURGE", "PERSON_DOWN", "ALTERCATION"):
                 cat = "FIGHT" if sev == "CRITICAL" else "BULLYING" if sev == "HIGH" else "ALTERCATION"
 
-            # Enforce severity floor from VideoMAE action_score so high-confidence fights/escalations stay CRITICAL/HIGH
+            # Trust VLM escalation for MEDIUM/HIGH buildup; enforce CRITICAL only for FIGHT or high-score ALTERCATION
             action_score = float(kf.get("score", 0.0))
-            if cat == "FIGHT" or (action_score >= 0.95 and cat in ("ALTERCATION", "BULLYING")) or action_score >= 0.98:
+            is_pre = kf.get("source") == "pre_incident"
+            if cat == "FIGHT":
                 sev = "CRITICAL"
-            elif action_score >= 0.70 and sev == "MEDIUM":
+            elif not is_pre and cat == "ALTERCATION" and action_score >= 0.95 and sev == "HIGH":
+                sev = "CRITICAL"
+            elif not is_pre and action_score >= 0.75 and sev == "MEDIUM" and cat != "CROWD_SURGE":
                 sev = "HIGH"
             headline = str(a.get("headline", "Safety Incident"))
+            action_label = str(a.get("actionLabel") or headline).strip().upper()[:40]
             alerts.append(
                 {
                     "t": kf["t"],
@@ -481,7 +602,7 @@ def analyze_with_single_openai_call(
                     "start": kf.get("start", max(0.0, kf["t"] - 1.5)),
                     "end": kf.get("end", min(dur, kf["t"] + 2.5)),
                     "severity": sev,
-                    "label": headline.upper(),
+                    "label": action_label,
                 }
             )
 
@@ -508,3 +629,88 @@ def analyze_with_single_openai_call(
         }
     except Exception:
         return _local_fallback([], keyframes, spatial, action)
+
+
+def analyze_video_with_vlm(
+    video_path: Path,
+    candidates: list[dict[str, Any]],
+    thumbs_dir: Path,
+    spatial: dict[str, Any],
+    action: dict[str, Any],
+    *,
+    use_openai: bool = True,
+    max_frames: int = 10,
+    chunk_threshold_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Analyze short clips in 1 call, or partition long videos (>3m) into bounded chunks."""
+    dur = float(spatial.get("duration", 0.0))
+    if dur <= chunk_threshold_sec:
+        keyframes = extract_alert_keyframes(video_path, candidates, thumbs_dir, max_frames=max_frames)
+        if use_openai:
+            return analyze_with_single_openai_call(keyframes, spatial, action)
+        return _local_fallback(candidates, keyframes, spatial, action)
+
+    n_chunks = min(6, max(2, int(math.ceil(dur / chunk_threshold_sec))))
+    chunk_len = dur / n_chunks
+    frames_per_chunk = max(6, min(8, max_frames))
+
+    all_alerts: list[dict[str, Any]] = []
+    all_windows: list[dict[str, Any]] = []
+    chunk_summaries: list[str] = []
+    key_findings: list[str] = []
+    op_insights: list[str] = []
+    safety_flags: list[str] = []
+    scene_type = "campus surveillance view"
+    any_vlm = False
+
+    for c_idx in range(n_chunks):
+        c_start = c_idx * chunk_len
+        c_end = dur if c_idx == n_chunks - 1 else (c_idx + 1) * chunk_len
+        c_cands = [c for c in candidates if c_start <= float(c["t"]) < c_end or (c_idx == n_chunks - 1 and float(c["t"]) == c_end)]
+        kfs = extract_alert_keyframes(
+            video_path,
+            c_cands,
+            thumbs_dir,
+            max_frames=frames_per_chunk,
+            thumb_prefix=f"c{c_idx}",
+            time_bounds=(c_start, c_end),
+        )
+        res = (
+            analyze_with_single_openai_call(kfs, spatial, action)
+            if use_openai
+            else _local_fallback(c_cands, kfs, spatial, action)
+        )
+        any_vlm = any_vlm or bool(res.get("vlmUsed"))
+        if res.get("sceneType"):
+            scene_type = res["sceneType"]
+        all_alerts.extend(res.get("alerts", []))
+        all_windows.extend(res.get("incidentWindows", []))
+
+        ins = res.get("insights", {})
+        if ins.get("what_happened"):
+            chunk_summaries.append(f"[{c_start:.0f}-{c_end:.0f}s] {ins['what_happened']}")
+        key_findings.extend(ins.get("key_findings", [])[:2])
+        op_insights.extend(ins.get("operational_insights", [])[:1])
+        safety_flags.extend(ins.get("safety_flags", [])[:2])
+
+    all_alerts, all_windows = _deduplicate_alerts(all_alerts, all_windows, gap_sec=6.0)
+    kpi = spatial["kpi"]
+    peak_w = kpi["peakWindow"]
+
+    return {
+        "sceneType": scene_type,
+        "alerts": all_alerts,
+        "incidentWindows": all_windows,
+        "insights": {
+            "headline": (
+                f"Over the {dur:.1f}s session ({n_chunks} segments), occupancy averaged {kpi['avgOccupancy']} "
+                f"(peak {kpi['peakOccupancy']} at {peak_w['start']:.0f}-{peak_w['end']:.1f}s) with {len(all_alerts)} alert(s)."
+            ),
+            "what_happened": " ".join(chunk_summaries) if chunk_summaries else f"Analyzed {n_chunks} segments across {dur:.1f}s.",
+            "key_findings": list(dict.fromkeys(key_findings))[:6],
+            "operational_insights": list(dict.fromkeys(op_insights))[:5],
+            "safety_flags": list(dict.fromkeys(safety_flags))[:8] or ["No physical altercations confirmed."],
+            "data_caveats": "Counts and incident flags are computer-vision estimates requiring human verification.",
+        },
+        "vlmUsed": any_vlm,
+    }

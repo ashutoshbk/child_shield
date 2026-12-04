@@ -144,6 +144,11 @@ export default function Home() {
     videoRef.current?.play();
   }, [seek]);
 
+  const isBeaconHost =
+    typeof window !== "undefined" &&
+    (window.location.hostname.toLowerCase() === "beacon.host" ||
+      window.location.hostname.toLowerCase().endsWith(".beacon.host"));
+
   return (
     <div className="min-h-screen">
       <StatusBar
@@ -196,8 +201,13 @@ export default function Home() {
             />
             <button
               onClick={() => fileInputRef.current?.click()}
-              disabled={analyzing}
-              className="flex items-center gap-1.5 rounded bg-primary px-3 py-1 font-mono text-xs font-700 text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+              disabled={analyzing || isBeaconHost}
+              title={
+                isBeaconHost
+                  ? "Video upload analysis requires the local GPU backend"
+                  : "Upload and analyze a CCTV video"
+              }
+              className="flex items-center gap-1.5 rounded bg-primary px-3 py-1 font-mono text-xs font-700 text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {analyzing ? (
                 <>
@@ -311,7 +321,7 @@ export default function Home() {
         {/* Footer ticker */}
         <footer className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4 pb-8 font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground/70">
           <span>
-            SENTRYCORR · Operational safety analytics · No identity or emotion
+            DEZZEX · Operational safety analytics · No identity or emotion
             inference
           </span>
           <span>
@@ -360,7 +370,12 @@ function VideoBindings({
     v.addEventListener("play", onPlay);
     v.addEventListener("pause", onPause);
     v.addEventListener("loadedmetadata", onLoaded);
-    return () => {
+    const isBeaconHost =
+    typeof window !== "undefined" &&
+    (window.location.hostname.toLowerCase() === "beacon.host" ||
+      window.location.hostname.toLowerCase().endsWith(".beacon.host"));
+
+  return () => {
       v.removeEventListener("timeupdate", onTimeUpdate);
       v.removeEventListener("play", onPlay);
       v.removeEventListener("pause", onPause);

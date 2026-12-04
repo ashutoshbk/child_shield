@@ -1,4 +1,5 @@
-// Incident log: all detected incident windows and spatial events sorted LOW -> MEDIUM -> HIGH -> CRITICAL.
+// Incident log: detected incident windows + non-overlapping spatial events with Time / Severity toggle.
+import { useState } from "react";
 import { useMonitor } from "@/contexts/MonitorContext";
 import { fmtClock, SEV_ORDER, sevStyle } from "@/lib/monitor";
 import { Panel } from "./Panel";
@@ -12,6 +13,8 @@ export function IncidentLog({
   onSeek: (t: number) => void;
 }) {
   const { data } = useMonitor();
+  const [sortBy, setSortBy] = useState<"time" | "severity">("time");
+
   // Pair each incident window with its VLM alert (by index)
   const windowRows = data.incidentWindows.map((w, i) => ({
     start: w.start,
@@ -55,17 +58,45 @@ export function IncidentLog({
       };
     });
 
-  const rows = [...windowRows, ...spatialRows].sort(
-    (a, b) => (SEV_ORDER[a.severity] ?? 0) - (SEV_ORDER[b.severity] ?? 0) || a.start - b.start,
+  const rows = [...windowRows, ...spatialRows].sort((a, b) =>
+    sortBy === "severity"
+      ? (SEV_ORDER[a.severity] ?? 0) - (SEV_ORDER[b.severity] ?? 0) || a.start - b.start
+      : a.start - b.start,
   );
 
   return (
     <Panel
       title="Incident Log"
       right={
-        <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-          {rows.length} alerts · LOW → CRITICAL
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+            {rows.length} alerts
+          </span>
+          <div className="flex rounded border border-border bg-background/60 p-0.5 font-mono text-[9px] uppercase tracking-wider">
+            <button
+              type="button"
+              onClick={() => setSortBy("time")}
+              className={`rounded-xs px-1.5 py-0.5 transition-colors ${
+                sortBy === "time"
+                  ? "bg-primary text-primary-foreground font-700"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              Time
+            </button>
+            <button
+              type="button"
+              onClick={() => setSortBy("severity")}
+              className={`rounded-xs px-1.5 py-0.5 transition-colors ${
+                sortBy === "severity"
+                  ? "bg-primary text-primary-foreground font-700"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              Severity
+            </button>
+          </div>
+        </div>
       }
       bodyClassName="p-0"
     >
