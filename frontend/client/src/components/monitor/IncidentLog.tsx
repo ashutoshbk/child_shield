@@ -1,6 +1,6 @@
-// Incident log: the 4 detected incident windows as an operational review list.
+// Incident log: all detected incident windows and spatial events sorted LOW -> MEDIUM -> HIGH -> CRITICAL.
 import { useMonitor } from "@/contexts/MonitorContext";
-import { fmtClock, sevStyle } from "@/lib/monitor";
+import { fmtClock, SEV_ORDER, sevStyle } from "@/lib/monitor";
 import { Panel } from "./Panel";
 import { ChevronRight } from "lucide-react";
 
@@ -12,14 +12,63 @@ export function IncidentLog({
   onSeek: (t: number) => void;
 }) {
   const { data } = useMonitor();
-  // pair each window with its alert (by index)
-  const rows = data.incidentWindows.map((w, i) => ({
-    ...w,
-    alert: data.alerts[i] ?? { t: w.start, zone: "Primary view", headline: w.label, description: "", category: undefined },
+  // Pair each incident window with its VLM alert (by index)
+  const windowRows = data.incidentWindows.map((w, i) => ({
+    start: w.start,
+    end: w.end,
+    severity: w.severity,
+    label: w.label,
+    alert: data.alerts[i] ?? {
+      t: w.start,
+      zone: "Primary view",
+      headline: w.label,
+      description: "",
+      category: undefined,
+    },
   }));
 
+  // Also include non-overlapping spatial surge/cluster events so operational logs stay complete
+  const spatialRows = (data.events ?? [])
+    .filter(
+      (ev) =>
+        (ev.type === "CROWD_SURGE" || ev.type === "CLUSTER_PROXIMITY") &&
+        !windowRows.some((w) => ev.t >= w.start - 1.5 && ev.t <= w.end + 1.5),
+    )
+    .map((ev) => {
+      const dur = ev.dwell ?? 2.0;
+      const isSurge = ev.type === "CROWD_SURGE";
+      const desc = isSurge
+        ? `Occupancy surged to ${ev.count ?? "elevated"} people in ${ev.zone}.`
+        : `Tight person-proximity cluster lasted ${dur.toFixed(1)}s in ${ev.zone}.`;
+      return {
+        start: ev.t,
+        end: ev.t + dur,
+        severity: isSurge ? "MEDIUM" : "LOW",
+        label: isSurge ? "CROWD SURGE" : "PROXIMITY CLUSTER",
+        alert: {
+          t: ev.t,
+          zone: ev.zone,
+          headline: isSurge ? "Crowd Surge" : "Proximity Cluster",
+          description: desc,
+          category: ev.type,
+        },
+      };
+    });
+
+  const rows = [...windowRows, ...spatialRows].sort(
+    (a, b) => (SEV_ORDER[a.severity] ?? 0) - (SEV_ORDER[b.severity] ?? 0) || a.start - b.start,
+  );
+
   return (
-    <Panel title="Incident Log" bodyClassName="p-0">
+    <Panel
+      title="Incident Log"
+      right={
+        <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+          {rows.length} alerts · LOW → CRITICAL
+        </span>
+      }
+      bodyClassName="p-0"
+    >
       <ul className="divide-y divide-border/70">
         {rows.map((r, i) => {
           const s = sevStyle(r.severity);

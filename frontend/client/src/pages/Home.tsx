@@ -15,10 +15,11 @@ import { IncidentLog } from "@/components/monitor/IncidentLog";
 import { HeatmapPanel } from "@/components/monitor/HeatmapPanel";
 import { SessionDebrief } from "@/components/monitor/SessionDebrief";
 import { SafetyChatbot } from "@/components/monitor/SafetyChatbot";
+import { VideoLibraryDialog } from "@/components/monitor/VideoLibraryDialog";
 import { sevStyle } from "@/lib/monitor";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Cpu, Loader2, Radio, RefreshCw, Upload } from "lucide-react";
+import { Cpu, Film, Loader2, Radio, RefreshCw, Upload } from "lucide-react";
 
 export default function Home() {
   const {
@@ -30,9 +31,12 @@ export default function Home() {
     progress,
     stageLabel,
     selectJob,
+    deleteJob,
     uploadVideo,
     reanalyzeCurrent,
+    refreshJobs,
   } = useMonitor();
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [currentTime, setCurrentTime] = useState(0);
@@ -173,7 +177,7 @@ export default function Home() {
                   .filter((j) => j.status === "COMPLETED")
                   .map((j) => (
                     <option key={j.id} value={j.id}>
-                      {j.feed_id} — {j.filename}
+                      {j.feed_id} — {j.filename} (#{j.id.slice(0, 6)})
                     </option>
                   ))}
               </select>
@@ -208,6 +212,23 @@ export default function Home() {
               )}
             </button>
 
+            <button
+              type="button"
+              onClick={() => {
+                refreshJobs();
+                setLibraryOpen(true);
+              }}
+              className="flex items-center gap-1.5 rounded border border-border bg-secondary px-2.5 py-1 font-mono text-xs font-600 text-secondary-foreground transition-colors hover:bg-accent"
+            >
+              <Film className="h-3.5 w-3.5 text-primary" />
+              Video Library
+              {backendOnline && (
+                <span className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {jobs.filter((j) => j.status === "COMPLETED").length}
+                </span>
+              )}
+            </button>
+
             {backendOnline && activeJobId && (
               <button
                 onClick={() => reanalyzeCurrent(true)}
@@ -219,6 +240,32 @@ export default function Home() {
                 Reanalyze
               </button>
             )}
+
+            <VideoLibraryDialog
+              open={libraryOpen}
+              onOpenChange={setLibraryOpen}
+              jobs={jobs}
+              activeJobId={activeJobId}
+              backendOnline={backendOnline}
+              onSelectJob={async (jobId) => {
+                await selectJob(jobId);
+                const chosen = jobs.find((j) => j.id === jobId);
+                toast.success(
+                  chosen ? `Loaded ${chosen.filename}` : "Loaded analyzed video",
+                );
+              }}
+              onDeleteJob={async (jobId) => {
+                const target = jobs.find((j) => j.id === jobId);
+                try {
+                  await deleteJob(jobId);
+                  toast.success(
+                    target ? `Deleted ${target.filename} (#${jobId.slice(0, 6)})` : "Deleted analyzed result",
+                  );
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "Delete failed");
+                }
+              }}
+            />
 
             <div className="hidden items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground xl:flex">
               <Cpu className="h-3.5 w-3.5" />

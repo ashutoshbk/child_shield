@@ -11,6 +11,12 @@ export interface JobSummary {
   stage_label: string;
   error?: string | null;
   created_at: number;
+  duration?: number;
+  alertCount?: number;
+  criticalCount?: number;
+  sceneType?: string;
+  previewThumb?: string;
+  headline?: string;
 }
 
 export interface MonitorData {
@@ -72,6 +78,7 @@ interface MonitorContextValue {
   progress: number;
   stageLabel: string;
   selectJob: (jobId: string) => Promise<void>;
+  deleteJob: (jobId: string) => Promise<void>;
   uploadVideo: (file: File, feedId?: string, useOpenAI?: boolean) => Promise<void>;
   reanalyzeCurrent: (useOpenAI?: boolean) => Promise<void>;
   refreshJobs: () => Promise<void>;
@@ -212,6 +219,31 @@ export function MonitorProvider({ children }: { children: React.ReactNode }) {
     [_waitForJob, activeJobId],
   );
 
+  const deleteJob = useCallback(
+    async (jobId: string) => {
+      const res = await fetch(`/api/jobs/${jobId}`, { method: "DELETE" });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail || `Delete failed (${res.status})`);
+      }
+
+      const remaining = jobs.filter((j) => j.id !== jobId);
+      setJobs(remaining);
+
+      if (activeJobId === jobId) {
+        const nextDone = remaining.find((j) => j.status === "COMPLETED");
+        if (nextDone) {
+          await selectJob(nextDone.id);
+        } else {
+          setActiveJobId(null);
+          setData(DATA as unknown as MonitorData);
+        }
+      }
+      await refreshJobs();
+    },
+    [activeJobId, jobs, refreshJobs, selectJob],
+  );
+
   return (
     <MonitorContext.Provider
       value={{
@@ -223,6 +255,7 @@ export function MonitorProvider({ children }: { children: React.ReactNode }) {
         progress,
         stageLabel,
         selectJob,
+        deleteJob,
         uploadVideo,
         reanalyzeCurrent,
         refreshJobs,

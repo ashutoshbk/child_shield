@@ -26,7 +26,7 @@ class ActionDetector:
             str(self.checkpoint_path), device=self.device, stride_sec=1.0
         )
 
-    def analyze(self, video_path: Path, on_threshold: float = 0.6) -> dict[str, Any]:
+    def analyze(self, video_path: Path, on_threshold: float = 0.45) -> dict[str, Any]:
         from vdet.stream import extract_events
 
         tl = self.detector.analyze(str(video_path), batch=8)
@@ -35,9 +35,9 @@ class ActionDetector:
             tl.t_center,
             tl.smoothed(3),
             on=on_threshold,
-            off=0.4,
-            min_dur=0.8,
-            merge_gap=1.5,
+            off=0.25,
+            min_dur=0.5,
+            merge_gap=0.8,
             pad=pad,
         )
 

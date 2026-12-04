@@ -22,4 +22,4 @@ jobs:
         run: python scripts/bump_version.py --check
 
       - name: Check backend syntax
-        run: python -m compileall backend/app.py backend/_version.py backend/chatbot.py backend/database.py backend/orchestrator.py backend/action_detector.py backend/spatial_tracker.py backend/vlm_analyzer.py
+        run: python -m compileall backend/app.py backend/_version.py backend/chatbot.py backend/database.py backend/openai_utils.py backend/orchestrator.py backend/action_detector.py backend/spatial_tracker.py backend/vlm_analyzer.py

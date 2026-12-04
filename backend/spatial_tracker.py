@@ -127,7 +127,7 @@ class SpatialTracker:
                     for i in range(count):
                         for j in range(i + 1, count):
                             dist = math.hypot(centers[i][0] - centers[j][0], centers[i][1] - centers[j][1])
-                            thresh = 0.65 * max(heights[i], heights[j])
+                            thresh = 0.80 * max(heights[i], heights[j])
                             if dist < thresh:
                                 close_pairs += 1
                                 cluster_pts.append(centers[i])
@@ -144,7 +144,7 @@ class SpatialTracker:
                         my = sum(p[1] for p in cluster_pts) / len(cluster_pts) / height
                         active_cluster_zone = _grid_zone_name(mx, my)
                 else:
-                    if active_cluster_start is not None and (t - active_cluster_start) >= 1.5:
+                    if active_cluster_start is not None and (t - active_cluster_start) >= 1.0:
                         cluster_events.append(
                             {
                                 "start": round(active_cluster_start, 2),
@@ -162,7 +162,7 @@ class SpatialTracker:
 
             frame_idx += 1
 
-        if active_cluster_start is not None and (duration - active_cluster_start) >= 1.5:
+        if active_cluster_start is not None and (duration - active_cluster_start) >= 1.0:
             cluster_events.append(
                 {
                     "start": round(active_cluster_start, 2),
@@ -255,6 +255,27 @@ class SpatialTracker:
             )
         events.sort(key=lambda e: e["t"])
 
+        # Top local motion-energy peaks spaced at least 3s apart for supplementary keyframe diversity
+        sec_energy = [
+            (s, sum(per_second_energy[s]) / len(per_second_energy[s]))
+            for s in sorted(per_second_energy.keys())
+            if per_second_energy[s]
+        ]
+        motion_peaks: list[dict[str, Any]] = []
+        if sec_energy:
+            e_vals = [e for _, e in sec_energy]
+            e_thresh = float(np.mean(e_vals) + 0.35 * np.std(e_vals))
+            for s, e in sorted(sec_energy, key=lambda item: item[1], reverse=True):
+                if e < e_thresh and len(motion_peaks) >= 4:
+                    break
+                if not any(abs(mp["t"] - float(s)) < 3.0 for mp in motion_peaks):
+                    motion_peaks.append(
+                        {"t": round(float(s) + 0.5, 2), "energy": round(e, 4)}
+                    )
+                if len(motion_peaks) >= 10:
+                    break
+            motion_peaks.sort(key=lambda mp: mp["t"])
+
         return {
             "fps": round(src_fps, 2),
             "duration": round(duration, 2),
@@ -262,6 +283,7 @@ class SpatialTracker:
             "height": height,
             "occupancy": occupancy,
             "clusterEvents": cluster_events,
+            "motionPeaks": motion_peaks,
             "events": events,
             "kpi": {
                 "avgOccupancy": avg_occ,

@@ -141,3 +141,16 @@ class JobDatabase:
         if not path.exists():
             return None
         return json.loads(path.read_text(encoding="utf-8"))
+
+    def count_jobs_using_video(self, video_path: str, exclude_job_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM jobs WHERE video_path = ? AND id != ?",
+                (video_path, exclude_job_id),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            return cur.rowcount > 0

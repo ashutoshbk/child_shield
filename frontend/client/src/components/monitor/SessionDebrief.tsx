@@ -1,4 +1,4 @@
-// GPT-5.5 session-level narrative: what happened, key findings, ops insights, safety flags.
+// GPT-6 Luna session-level narrative: what happened, key findings, ops insights, safety flags.
 import { useMonitor } from "@/contexts/MonitorContext";
 import { Panel } from "./Panel";
 import {
@@ -19,7 +19,7 @@ export function SessionDebrief() {
         className="lg:col-span-2"
         right={
           <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-            GPT-5.5 · session reasoning
+            GPT-6 Luna · session reasoning
           </span>
         }
       >

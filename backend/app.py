@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import shutil
 import uuid
 from contextlib import asynccontextmanager
@@ -11,7 +13,7 @@ from typing import Annotated, Optional
 
 from dotenv import load_dotenv
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -68,9 +70,41 @@ async def health():
     }
 
 
+def _summarize_job(job: dict) -> dict:
+    """Attach lightweight result summary fields for completed jobs."""
+    item = dict(job)
+    rp = item.get("result_path")
+    if item.get("status") != "COMPLETED" or not rp:
+        return item
+    p = Path(rp)
+    if not p.is_file():
+        return item
+    try:
+        res = json.loads(p.read_text(encoding="utf-8"))
+        alerts = res.get("alerts", [])
+        item["duration"] = res.get("duration")
+        item["alertCount"] = len(alerts)
+        item["criticalCount"] = sum(
+            1 for a in alerts if str(a.get("severity", "")).upper() == "CRITICAL"
+        )
+        item["sceneType"] = res.get("sceneType")
+        item["previewThumb"] = alerts[0].get("thumb") if alerts else res.get("heatmap")
+        item["headline"] = res.get("insights", {}).get("headline")
+    except Exception:
+        pass
+    return item
+
+
+def _is_delete_disabled(request: Request) -> bool:
+    """Block destructive job deletion on Beacon deployments or when DISABLE_DELETE is set."""
+    host = (request.headers.get("host") or "").split(":")[0].lower()
+    env_disabled = os.environ.get("DISABLE_DELETE", "").strip().lower() in ("1", "true", "yes")
+    return env_disabled or host == "beacon.host" or host.endswith(".beacon.host")
+
+
 @app.get("/api/jobs")
 async def list_jobs():
-    return {"jobs": db.list_jobs()}
+    return {"jobs": [_summarize_job(job) for job in db.list_jobs()]}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -146,6 +180,29 @@ async def reanalyze_job(
     )
     orchestrator.submit(new_job_id, video_path, feed_id=job["feed_id"], use_openai=use_openai)
     return {"jobId": new_job_id, "status": "QUEUED"}
+
+
+@app.delete("/api/jobs/{job_id}")
+async def delete_job(job_id: str, request: Request):
+    if _is_delete_disabled(request):
+        raise HTTPException(status_code=403, detail="Delete is disabled in Beacon/deployed mode")
+
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.get("status") in ("QUEUED", "RUNNING"):
+        raise HTTPException(status_code=409, detail="Cannot delete an active job")
+
+    job_dir = STORAGE_DIR / "jobs" / job_id
+    if job_dir.exists():
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+    video_path_str = job.get("video_path")
+    if video_path_str and db.count_jobs_using_video(video_path_str, exclude_job_id=job_id) == 0:
+        Path(video_path_str).unlink(missing_ok=True)
+
+    db.delete_job(job_id)
+    return {"deleted": True, "jobId": job_id}
 
 
 @app.get("/media/{job_id}/video")

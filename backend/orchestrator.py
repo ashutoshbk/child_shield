@@ -133,12 +133,12 @@ class PipelineOrchestrator:
                 else:
                     # Stage 1A: VideoMAE-S
                     self._emit_progress(job_id, "RUNNING", 50, "Running VideoMAE-S action scoring...")
-                    action = self._get_action().analyze(video_path, on_threshold=0.6)
+                    action = self._get_action().analyze(video_path, on_threshold=0.45)
                     candidates = self._merge_candidates(action, spatial)
 
-            # Stage 2: Extract max 6 keyframes & 1-call OpenAI (with local fallback)
-            self._emit_progress(job_id, "RUNNING", 80, "Extracting alert keyframes...")
-            keyframes = extract_alert_keyframes(video_path, candidates, thumbs_dir, max_frames=6)
+            # Stage 2: Extract max 10 visually distinct keyframes & 1-call OpenAI (with local fallback)
+            self._emit_progress(job_id, "RUNNING", 80, "Extracting distinct alert keyframes...")
+            keyframes = extract_alert_keyframes(video_path, candidates, thumbs_dir, max_frames=10)
 
             if use_openai:
                 self._emit_progress(job_id, "RUNNING", 90, "Analyzing keyframes with OpenAI (1-call)...")
@@ -176,19 +176,57 @@ class PipelineOrchestrator:
     def _merge_candidates(action: dict[str, Any], spatial: dict[str, Any]) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
         for ev in action.get("events", []):
-            t_mid = round((ev["start"] + ev["end"]) / 2.0, 2)
-            candidates.append(
-                {
-                    "t": t_mid,
-                    "start": ev["start"],
-                    "end": ev["end"],
-                    "score": float(ev.get("peak", ev.get("score", 0.7))),
-                    "source": "videomae",
-                    "zone": "Primary view",
-                }
-            )
+            ev_start = float(ev["start"])
+            ev_end = float(ev["end"])
+            score = float(ev.get("peak", ev.get("score", 0.7)))
+            dur = ev_end - ev_start
+            t_mid = round((ev_start + ev_end) / 2.0, 2)
+
+            if dur > 4.5:
+                # Guarantee 1 primary frame per event, then space extra checkpoints >= 6.5s apart
+                candidates.append(
+                    {
+                        "t": t_mid,
+                        "start": max(ev_start, round(t_mid - 2.5, 2)),
+                        "end": min(ev_end, round(t_mid + 2.5, 2)),
+                        "score": score,
+                        "source": "videomae",
+                        "detail_order": 0,
+                        "zone": "Primary view",
+                    }
+                )
+                sample_t = ev_start + 1.5
+                detail_idx = 0
+                while sample_t <= ev_end - 0.5:
+                    t_cur = round(sample_t, 2)
+                    if abs(t_cur - t_mid) >= 4.0:
+                        candidates.append(
+                            {
+                                "t": t_cur,
+                                "start": max(ev_start, round(t_cur - 2.5, 2)),
+                                "end": min(ev_end, round(t_cur + 2.5, 2)),
+                                "score": score,
+                                "source": "videomae_detail",
+                                "detail_order": detail_idx,
+                                "zone": "Primary view",
+                            }
+                        )
+                        detail_idx += 1
+                    sample_t += 6.5
+            else:
+                candidates.append(
+                    {
+                        "t": t_mid,
+                        "start": ev_start,
+                        "end": ev_end,
+                        "score": score,
+                        "source": "videomae",
+                        "detail_order": 0,
+                        "zone": "Primary view",
+                    }
+                )
         # Add close-call VideoMAE peak if no formal alert fired
-        if not candidates and action.get("topScore", 0.0) >= 0.30:
+        if not candidates and action.get("topScore", 0.0) >= 0.20:
             candidates.append(
                 {
                     "t": action["topTime"],
@@ -202,7 +240,7 @@ class PipelineOrchestrator:
         # Add spatial cluster events that don't overlap existing candidates
         for ce in spatial.get("clusterEvents", []):
             t_mid = round((ce["start"] + ce["end"]) / 2.0, 2)
-            if not any(abs(c["t"] - t_mid) < 4.0 for c in candidates):
+            if not any(abs(c["t"] - t_mid) < 2.0 for c in candidates):
                 candidates.append(
                     {
                         "t": t_mid,
@@ -211,6 +249,36 @@ class PipelineOrchestrator:
                         "score": 0.45,
                         "source": "cluster",
                         "zone": ce["zone"],
+                    }
+                )
+        # Add crowd surge events that don't overlap existing candidates
+        for ev in spatial.get("events", []):
+            if ev.get("type") != "CROWD_SURGE":
+                continue
+            t_ev = float(ev["t"])
+            if not any(abs(c["t"] - t_ev) < 2.0 for c in candidates):
+                candidates.append(
+                    {
+                        "t": round(t_ev, 2),
+                        "start": max(0.0, t_ev - 1.5),
+                        "end": t_ev + 2.5,
+                        "score": 0.40,
+                        "source": "surge",
+                        "zone": ev.get("zone", "Primary view"),
+                    }
+                )
+        # Add high-motion peaks for supplementary visual diversity
+        for mp in spatial.get("motionPeaks", []):
+            t_mp = float(mp["t"])
+            if not any(abs(c["t"] - t_mp) < 2.5 for c in candidates):
+                candidates.append(
+                    {
+                        "t": t_mp,
+                        "start": max(0.0, t_mp - 1.5),
+                        "end": t_mp + 2.0,
+                        "score": 0.25,
+                        "source": "motion",
+                        "zone": "Primary view",
                     }
                 )
         candidates.sort(key=lambda c: c["t"])

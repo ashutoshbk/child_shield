@@ -15,7 +15,7 @@ Video Upload (.mp4 / .avi / .mov)
         ├──► 2. VideoMAE-S (vdet_small.pt, GPU)
         │       └── Spatiotemporal fight & bullying action scoring
         │
-        ├──► 3. Single-Call OpenAI Vision (gpt-4o-mini, low-detail, max 6 frames)
+        ├──► 3. Single-Call OpenAI Vision (gpt-6-luna, low-detail, max 10 distinct frames)
         │       └── Classifies FIGHT / BULLYING / CROWD_SURGE / PERSON_DOWN / ALTERCATION
         │       └── Generates plain-English descriptions & AI Session Debrief
         │

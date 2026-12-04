@@ -1,4 +1,4 @@
-"""Option 1: Telemetry & Incident RAG Chatbot (text-only gpt-4o-mini + local fallback)."""
+"""Option 1: Telemetry & Incident RAG Chatbot (text-only gpt-6-luna + local fallback)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 from typing import Any, Optional
 
 from .database import JobDatabase
+from .openai_utils import DEFAULT_OPENAI_MODEL, create_json_completion
 
 
 def _fmt_clock(sec: float) -> str:
@@ -119,9 +120,9 @@ def answer_safety_query(
     job_id: Optional[str] = None,
     scope: str = "current",
     history: Optional[list[dict[str, str]]] = None,
-    model: str = "gpt-4o-mini",
+    model: str = DEFAULT_OPENAI_MODEL,
 ) -> dict[str, Any]:
-    """Query processed CCTV telemetry & incidents using text-only gpt-4o-mini."""
+    """Query processed CCTV telemetry & incidents using text-only gpt-6-luna."""
     contexts: list[dict[str, Any]] = []
 
     if scope == "all":
@@ -184,14 +185,12 @@ def answer_safety_query(
             }
         )
 
-        resp = client.chat.completions.create(
+        parsed = create_json_completion(
+            client,
             model=model,
             messages=messages,
-            response_format={"type": "json_object"},
-            temperature=0.2,
-            max_tokens=400,
+            max_completion_tokens=400,
         )
-        parsed = json.loads(resp.choices[0].message.content or "{}")
         timestamps = []
         for ts in parsed.get("timestamps", []):
             if "t" in ts:
