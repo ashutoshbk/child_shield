@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import shutil
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -96,11 +97,11 @@ class PipelineOrchestrator:
             thumbs_dir = job_out / "thumbs"
 
             # Convert non-MP4 (e.g., .avi/.mov/.mkv) to browser-playable H.264 MP4
-            if video_path.suffix.lower() != ".mp4":
+            playable_mp4 = job_out / "playable.mp4"
+            if video_path.suffix.lower() != ".mp4" and not playable_mp4.is_file():
                 self._emit_progress(job_id, "RUNNING", 3, "Transcoding video for browser playback...")
                 import imageio_ffmpeg
                 ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-                playable_mp4 = job_out / "playable.mp4"
                 subprocess.run(
                     [
                         ffmpeg_exe, "-y", "-i", str(video_path),
@@ -138,6 +139,8 @@ class PipelineOrchestrator:
 
             # Stage 2: Extract distinct 2x2 temporal+zoom strips & analyze (chunked for >3m clips)
             self._emit_progress(job_id, "RUNNING", 85, "Extracting 2x2 zoom keyframes & analyzing with OpenAI...")
+            if thumbs_dir.exists():
+                shutil.rmtree(thumbs_dir, ignore_errors=True)
             vlm = analyze_video_with_vlm(
                 video_path,
                 candidates,

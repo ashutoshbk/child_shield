@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-11
+
+### Added
+- Safe pull-before-push team deployment script (`scripts/deploy_beacon.py`) with HTTP Basic Auth support, live job/media preservation, `--dry-run`, and fail-closed overwrite protection.
+- Updated `.env.example` and `README.md` with Beacon team deployment variables and usage instructions.
+
+### Fixed
+- Updated `POST /api/jobs/{job_id}/reanalyze` to re-run and update existing Video Library entries in-place without creating duplicate job rows, while clearing stale alert thumbnails and skipping redundant `.mp4` transcoding in `PipelineOrchestrator`.
+
 ## [1.2.0] - 2026-12-05
 
 ### Added

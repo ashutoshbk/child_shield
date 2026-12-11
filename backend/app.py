@@ -167,20 +167,21 @@ async def reanalyze_job(
     job = db.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    if job.get("status") in ("QUEUED", "RUNNING"):
+        raise HTTPException(status_code=409, detail="Job is already running")
     video_path = Path(job["video_path"])
     if not video_path.exists():
         raise HTTPException(status_code=404, detail="Source video file no longer exists on disk")
 
-    new_job_id = uuid.uuid4().hex[:12]
-    db.create_job(
-        job_id=new_job_id,
-        video_hash=job["video_hash"],
-        filename=job["filename"],
-        video_path=str(video_path),
-        feed_id=job["feed_id"],
+    db.update_job(
+        job_id,
+        status="QUEUED",
+        progress=0,
+        stage_label="Queued for re-analysis",
+        error="",
     )
-    orchestrator.submit(new_job_id, video_path, feed_id=job["feed_id"], use_openai=use_openai)
-    return {"jobId": new_job_id, "status": "QUEUED"}
+    orchestrator.submit(job_id, video_path, feed_id=job["feed_id"], use_openai=use_openai)
+    return {"jobId": job_id, "status": "QUEUED"}
 
 
 @app.delete("/api/jobs/{job_id}")

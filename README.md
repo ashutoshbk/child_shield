@@ -100,3 +100,18 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
   python scripts/bump_version.py patch   # or: minor | major | 1.2.3 [--tag]
   ```
 - **GitHub tags:** Release tags use the `vMAJOR.MINOR.PATCH` format (e.g., `v1.0.0`).
+
+---
+
+## Team Static Deployment (Beacon.host)
+
+To append newly tested local videos to `https://camex-safety-monitor.beacon.host` **without overwriting or deleting older hosted videos**:
+
+1. Set `BEACON_API_KEY`, `BEACON_SLUG=camex-safety-monitor`, and (if password-protected) `BEACON_SITE_USER` / `BEACON_SITE_PASS` in `.env`.
+2. Analyze the test video locally at `http://localhost:3000/`.
+3. Preview the merge plan safely (`--dry-run`) and then publish:
+   ```powershell
+   python scripts/deploy_beacon.py --dry-run
+   python scripts/deploy_beacon.py
+   ```
+   `scripts/deploy_beacon.py` pulls all existing live jobs and media first and aborts automatically if the existing `jobs.json` cannot be read.
