@@ -24,58 +24,202 @@ const QUICK_PROMPTS = [
   "Summarize all incidents",
 ];
 
+function shortTime(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function cleanSentence(description: string, headline: string): string {
+  const raw = (description || headline || "something unusual happened").trim();
+  let first = raw.split(";")[0].split(".")[0].trim();
+  const low = first.toLowerCase();
+  for (const noise of [
+    "requires human verification",
+    "requires immediate human verification",
+    "human verification is required",
+    "staff should verify",
+    "verify from the full footage",
+  ]) {
+    const idx = low.indexOf(noise);
+    if (idx !== -1) {
+      first = first.slice(0, idx).replace(/[\s,;-]+$/, "");
+      break;
+    }
+  }
+  if (!first) first = (headline || "something unusual happened").trim().replace(/\.+$/, "");
+  return first.length > 1 ? first[0].toLowerCase() + first.slice(1) : first.toLowerCase();
+}
+
+const SEV_SCORE: Record<string, number> = { CRITICAL: 3, HIGH: 2, MEDIUM: 1, LOW: 0 };
+
+function matchesQuestion(q: string, a: MonitorData["alerts"][number]): boolean {
+  const cat = (a.category ?? "").toLowerCase();
+  const hay = `${a.headline} ${a.description} ${cat}`.toLowerCase();
+  if (q.includes("fight")) {
+    return (
+      cat === "fight" ||
+      (a.severity === "CRITICAL" && cat !== "person_down") ||
+      ["grappl", "shove", "altercation"].some((w) => hay.includes(w))
+    );
+  }
+  if (q.includes("bully")) {
+    return (
+      cat === "bullying" ||
+      ["bully", "crowd", "surround", "corner", "intimid", "push", "shove", "hold", "pin"].some((w) =>
+        hay.includes(w),
+      )
+    );
+  }
+  if (["down", "fall", "hurt", "injur", "floor"].some((k) => q.includes(k))) {
+    return cat === "person_down" || ["down", "floor", "fall", "kneel"].some((w) => hay.includes(w));
+  }
+  if (["crowd", "surge", "busy", "peak", "occupancy"].some((k) => q.includes(k))) {
+    return cat.includes("surge") || cat.includes("crowd");
+  }
+  return true;
+}
+
+function pickRelevant<T extends { a: MonitorData["alerts"][number] }>(items: T[], limit: number, q: string): T[] {
+  if (items.length <= limit) return items;
+  if (q.includes("fight") || q.includes("bully")) {
+    const ranked = [...items]
+      .sort((x, y) => {
+        const xExact =
+          (q.includes("fight") && (x.a.category ?? "").toUpperCase() === "FIGHT") ||
+          (q.includes("bully") && (x.a.category ?? "").toUpperCase() === "BULLYING")
+            ? 1
+            : 0;
+        const yExact =
+          (q.includes("fight") && (y.a.category ?? "").toUpperCase() === "FIGHT") ||
+          (q.includes("bully") && (y.a.category ?? "").toUpperCase() === "BULLYING")
+            ? 1
+            : 0;
+        if (yExact !== xExact) return yExact - xExact;
+        const sevDiff =
+          (SEV_SCORE[y.a.severity.toUpperCase()] ?? 1) - (SEV_SCORE[x.a.severity.toUpperCase()] ?? 1);
+        if (sevDiff !== 0) return sevDiff;
+        return y.a.t - x.a.t;
+      })
+      .slice(0, limit);
+    return ranked.sort((x, y) => x.a.t - y.a.t);
+  }
+  let peakIdx = 1;
+  for (let i = 2; i < items.length - 1; i++) {
+    if (
+      (SEV_SCORE[items[i].a.severity.toUpperCase()] ?? 1) >
+      (SEV_SCORE[items[peakIdx].a.severity.toUpperCase()] ?? 1)
+    ) {
+      peakIdx = i;
+    }
+  }
+  const idxs = Array.from(new Set([0, peakIdx, items.length - 1])).sort((a, b) => a - b);
+  return idxs.slice(0, limit).map((i) => items[i]);
+}
+
+function directVerdictLead(
+  items: Array<{ a: MonitorData["alerts"][number] }>,
+  sceneType?: string,
+): string {
+  const cats = new Set(items.map((x) => (x.a.category ?? "").toUpperCase()));
+  const where = sceneType ? ` in this ${sceneType}` : "";
+  let what = "Students are having a tense confrontation";
+  if (cats.has("FIGHT") && cats.has("BULLYING")) {
+    what = "There's bullying that turns into a fight";
+  } else if (cats.has("FIGHT") && cats.has("PERSON_DOWN")) {
+    what = "There's a fight where a student ends up on the floor";
+  } else if (cats.has("FIGHT")) {
+    what = "There's a physical fight happening";
+  } else if (cats.has("BULLYING") && cats.has("PERSON_DOWN")) {
+    what = "There's bullying where a student ends up on the floor";
+  } else if (cats.has("BULLYING")) {
+    what = "There's bullying happening";
+  } else if (cats.has("PERSON_DOWN")) {
+    what = "A student drops onto the floor";
+  } else if (cats.has("CROWD_SURGE")) {
+    what = "There's heavy crowding";
+  }
+  return `${what}${where}.`;
+}
+
 function buildLocalChatAnswer(question: string, data: MonitorData): {
   answer: string;
   timestamps: TimestampJump[];
 } {
   const q = question.toLowerCase();
-  const timestamps: TimestampJump[] = [];
-  const lines: string[] = [];
+  const askingCrowd = ["crowd", "surge", "busy", "peak", "occupancy"].some((k) => q.includes(k));
+  const askingSpecific = ["fight", "bully", "down", "fall", "hurt", "injur"].some((k) => q.includes(k));
 
+  const matched: Array<{ a: MonitorData["alerts"][number]; ts: TimestampJump }> = [];
   for (const a of data.alerts) {
-    const cat = (a.category ?? "").toLowerCase();
-    const hay = `${a.headline} ${a.description} ${cat}`.toLowerCase();
-    const match =
-      (q.includes("fight") && (hay.includes("fight") || hay.includes("grappl") || a.severity === "CRITICAL")) ||
-      (q.includes("bully") && (hay.includes("bully") || hay.includes("surround") || hay.includes("corner") || hay.includes("push"))) ||
-      ((q.includes("crowd") || q.includes("surge")) && (hay.includes("crowd") || hay.includes("surge"))) ||
-      (!["fight", "bully", "crowd", "surge", "peak"].some((k) => q.includes(k)));
-    if (match) {
-      timestamps.push({
-        t: a.t,
-        label: `${fmtClock(a.t)} · ${a.category ?? a.severity}`,
-        jobId: data.jobId ?? null,
-        feedId: data.feedId,
-        severity: a.severity,
+    if (matchesQuestion(q, a)) {
+      matched.push({
+        a,
+        ts: {
+          t: a.t,
+          label: `${fmtClock(a.t)} · ${a.category ?? a.severity}`,
+          jobId: data.jobId ?? null,
+          feedId: data.feedId,
+          severity: a.severity,
+        },
       });
-      lines.push(`• [${fmtClock(a.t)}] (${a.severity}): ${a.headline} — ${a.description}`);
     }
   }
 
-  if (q.includes("crowd") || q.includes("peak") || q.includes("occupancy")) {
+  let peakNote = "";
+  let peakTs: TimestampJump | null = null;
+  if (askingCrowd && data.kpi.peakWindow?.max > 0) {
     const pw = data.kpi.peakWindow;
-    timestamps.push({
+    peakTs = {
       t: pw.start,
       label: `${fmtClock(pw.start)} · PEAK (${pw.max})`,
       jobId: data.jobId ?? null,
       feedId: data.feedId,
       severity: "MEDIUM",
-    });
-    lines.push(
-      `• Peak occupancy reached ${pw.max} people between ${fmtClock(pw.start)} and ${fmtClock(pw.end)} (avg ${pw.avg}).`,
+    };
+    const place = data.sceneType ? `in the ${data.sceneType}` : "here";
+    peakNote = `It got busiest ${place} between ${shortTime(pw.start)} and ${shortTime(pw.end)}, with up to ${pw.max} people in view.`;
+  }
+
+  if (askingCrowd && !askingSpecific && peakNote && peakTs) {
+    return { answer: peakNote, timestamps: [peakTs] };
+  }
+
+  if (matched.length === 0 && !peakNote) {
+    if (q.includes("fight")) return { answer: "No fighting showed up in this video.", timestamps: [] };
+    if (q.includes("bully")) return { answer: "I didn't spot clear bullying in this video.", timestamps: [] };
+    return { answer: "Nothing unusual showed up for that in this video.", timestamps: [] };
+  }
+
+  const chosen = pickRelevant(matched, askingSpecific ? 2 : 3, q);
+  const timestamps = chosen.map((m) => m.ts);
+  if (peakTs && askingCrowd) timestamps.push(peakTs);
+
+  const sentences: string[] = [];
+  if (!askingSpecific) {
+    sentences.push(directVerdictLead(matched, data.sceneType));
+  }
+  if (chosen.length === 1) {
+    const a1 = chosen[0].a;
+    sentences.push(
+      `${askingSpecific ? "Yes — around" : "Around"} ${shortTime(a1.t)}, ${cleanSentence(a1.description, a1.headline)}.`,
+    );
+  } else if (chosen.length === 2) {
+    const [a1, a2] = [chosen[0].a, chosen[1].a];
+    sentences.push(
+      `${askingSpecific ? "Yes — around" : "Around"} ${shortTime(a1.t)}, ${cleanSentence(a1.description, a1.headline)}.`,
+    );
+    sentences.push(`Then around ${shortTime(a2.t)}, ${cleanSentence(a2.description, a2.headline)}.`);
+  } else if (chosen.length >= 3) {
+    const [a1, a2, a3] = [chosen[0].a, chosen[1].a, chosen[2].a];
+    sentences.push(`First around ${shortTime(a1.t)}, ${cleanSentence(a1.description, a1.headline)}.`);
+    sentences.push(
+      `By ${shortTime(a2.t)}, ${cleanSentence(a2.description, a2.headline)}, and around ${shortTime(a3.t)}, ${cleanSentence(a3.description, a3.headline)}.`,
     );
   }
 
-  if (lines.length === 0) {
-    return {
-      answer: data.insights.headline || "No matching incidents were found in this clip.",
-      timestamps: [],
-    };
-  }
-  return {
-    answer: `From ${data.feedId} analysis:\n${lines.slice(0, 6).join("\n")}`,
-    timestamps: timestamps.slice(0, 6),
-  };
+  if (peakNote && askingCrowd) sentences.push(peakNote);
+  return { answer: sentences.join(" "), timestamps: timestamps.slice(0, 5) };
 }
 
 export function SafetyChatbot({ onSeek }: { onSeek: (t: number) => void }) {

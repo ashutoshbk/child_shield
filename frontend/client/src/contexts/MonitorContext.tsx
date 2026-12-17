@@ -19,6 +19,17 @@ export interface JobSummary {
   headline?: string;
 }
 
+export type NormBox = [number, number, number, number];
+
+// [trackId, x1, y1, x2, y2, role (0=bystander, 1=involved)]
+export type TrackedPersonBox = [number, number, number, number, number, number];
+
+export interface FrameTrackSample {
+  t: number;
+  boxes: TrackedPersonBox[];
+  focus?: NormBox;
+}
+
 export interface MonitorData {
   jobId?: string;
   video: string;
@@ -28,7 +39,13 @@ export interface MonitorData {
   duration: number;
   width: number;
   height: number;
-  incidentWindows: { start: number; end: number; severity: string; label: string }[];
+  incidentWindows: {
+    start: number;
+    end: number;
+    severity: string;
+    label: string;
+    roi?: NormBox;
+  }[];
   alerts: {
     t: number;
     severity: string;
@@ -37,8 +54,10 @@ export interface MonitorData {
     headline: string;
     description: string;
     thumb: string;
+    roi?: NormBox;
   }[];
   occupancy: { t: number; count: number }[];
+  frameTracks?: FrameTrackSample[];
   actionTimeline?: { t: number[]; p: number[] };
   events: { t: number; type: string; zone: string; count: number | null; dwell: number | null }[];
   kpi: {

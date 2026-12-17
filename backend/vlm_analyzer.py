@@ -282,6 +282,7 @@ def extract_alert_keyframes(
                 **item,
                 "idx": idx,
                 "thumb_name": thumb_name,
+                "roi": [round(float(v), 3) for v in roi],
                 "b64": _resize_and_encode(strip, max_side=1024),
             }
         )
@@ -297,6 +298,34 @@ _STOPWORDS = {
 }
 
 _SEV_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+
+
+def _parse_incident_box(
+    raw_box: Any,
+    fallback_roi: Optional[list[float] | tuple[float, ...]] = None,
+) -> Optional[list[float]]:
+    """Parse VLM 0..1000 (or 0..1) [x1, y1, x2, y2] box into clamped [0..1] coordinates."""
+    if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+        try:
+            vals = [float(v) for v in raw_box]
+            scale = 1000.0 if max(vals) > 1.5 else 1.0
+            x1, y1, x2, y2 = (v / scale for v in vals)
+            if x1 > x2:
+                x1, x2 = x2, x1
+            if y1 > y2:
+                y1, y2 = y2, y1
+            x1 = max(0.0, min(1.0, x1))
+            y1 = max(0.0, min(1.0, y1))
+            x2 = max(0.0, min(1.0, x2))
+            y2 = max(0.0, min(1.0, y2))
+            bw, bh = x2 - x1, y2 - y1
+            if bw >= 0.03 and bh >= 0.03 and not (bw > 0.92 and bh > 0.92):
+                return [round(x1, 3), round(y1, 3), round(x2, 3), round(y2, 3)]
+        except (TypeError, ValueError):
+            pass
+    if isinstance(fallback_roi, (list, tuple)) and len(fallback_roi) == 4:
+        return [round(float(v), 3) for v in fallback_roi]
+    return None
 
 
 def _headline_tokens(text: str) -> set[str]:
@@ -354,9 +383,12 @@ def _deduplicate_alerts(
                     "end": max(float(prev_win["end"]), float(win["end"])),
                     "severity": alert["severity"],
                     "label": win.get("label") or alert["headline"].upper(),
+                    **({"roi": win.get("roi") or prev_win.get("roi")} if (win.get("roi") or prev_win.get("roi")) else {}),
                 }
             else:
                 prev_win["end"] = max(float(prev_win["end"]), float(win["end"]))
+                if not prev_win.get("roi") and win.get("roi"):
+                    prev_win["roi"] = win["roi"]
 
     return kept_alerts, kept_windows
 
@@ -468,6 +500,9 @@ def analyze_with_single_openai_call(
     model: str = DEFAULT_OPENAI_MODEL,
 ) -> dict[str, Any]:
     """Make at most ONE OpenAI Vision call to label alerts and write the debrief."""
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key or not keyframes:
         return _local_fallback([], keyframes, spatial, action)
@@ -530,7 +565,7 @@ def analyze_with_single_openai_call(
             '  "sceneType": "string",\n'
             '  "alerts": [\n'
             '    {"imageIndex": 0, "category": "FIGHT|BULLYING|CROWD_SURGE|PERSON_DOWN|ALTERCATION", "actionLabel": "SHORT SUB-LABEL", "severity": "CRITICAL|HIGH|MEDIUM", "zone": "short location", "headline": "4-6 word specific plain-English title", "description": "1-2 short, simple sentences describing who is doing what. Requires human verification."}\n'
-            "  ],\n"
+            '  ],\n'
             '  "insights": {\n'
             '    "headline": "1 detailed summary sentence with peak count and time window",\n'
             '    "what_happened": "3-4 factual sentences citing exact 5-second occupancy windows and incident progression",\n'
@@ -627,8 +662,93 @@ def analyze_with_single_openai_call(
             "insights": insights,
             "vlmUsed": True,
         }
-    except Exception:
+    except Exception as exc:
+        print(f"[vlm_analyzer] OpenAI Vision fallback ({type(exc).__name__}): {exc}")
         return _local_fallback([], keyframes, spatial, action)
+
+
+def _localize_alert_boxes_with_vlm(
+    video_path: Path,
+    alerts: list[dict[str, Any]],
+    incident_windows: list[dict[str, Any]],
+    model: str = DEFAULT_OPENAI_MODEL,
+) -> None:
+    """Query gpt-6-luna on clean 1024x576 detail='high' frames for each confirmed alert (without changing alert logic)."""
+    if not alerts:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    from dotenv import load_dotenv
+    from openai import OpenAI
+
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        return
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+
+    frames_b64: list[Optional[str]] = []
+    for a in alerts:
+        idx = int(np.clip(float(a["t"]) * fps, 0, total - 1))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            resized = cv2.resize(frame, (1024, 576), interpolation=cv2.INTER_AREA)
+            ok_enc, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            frames_b64.append(base64.b64encode(buf.tobytes()).decode("utf-8") if ok_enc else None)
+        else:
+            frames_b64.append(None)
+    cap.release()
+
+    client = OpenAI(api_key=api_key)
+
+    def _locate_one(idx: int) -> tuple[int, Optional[list[float]]]:
+        b64 = frames_b64[idx]
+        if not b64:
+            return idx, None
+        alert = alerts[idx]
+        prompt = (
+            "Inspect this 1024x576 CCTV frame. Find ONLY the real bullying/cornering/physical confrontation "
+            f"(alert context: {alert.get('headline', '')} — {alert.get('category', '')}). "
+            "Ignore seated students, calm walkers, or kids playfully messing around in open space if a real "
+            "cornering/crowding confrontation is happening near a wall or stairwell. "
+            'Return strict JSON: {"incidentBox": [x1, y1, x2, y2]} in integer 0..1000 normalized coordinates '
+            "tightly enclosing only the people involved in that incident."
+        )
+        try:
+            parsed = create_json_completion(
+                client,
+                model=model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"},
+                            },
+                        ],
+                    }
+                ],
+                max_completion_tokens=120,
+                temperature=0.1,
+            )
+            return idx, _parse_incident_box(parsed.get("incidentBox"), None)
+        except Exception as exc:
+            print(f"[vlm_analyzer] incidentBox localization fallback ({type(exc).__name__}): {exc}")
+            return idx, None
+
+    with ThreadPoolExecutor(max_workers=min(6, len(alerts))) as pool:
+        for idx, box in pool.map(_locate_one, range(len(alerts))):
+            if box:
+                alerts[idx]["roi"] = box
+                if idx < len(incident_windows):
+                    incident_windows[idx]["roi"] = box
 
 
 def analyze_video_with_vlm(
@@ -647,7 +767,10 @@ def analyze_video_with_vlm(
     if dur <= chunk_threshold_sec:
         keyframes = extract_alert_keyframes(video_path, candidates, thumbs_dir, max_frames=max_frames)
         if use_openai:
-            return analyze_with_single_openai_call(keyframes, spatial, action)
+            res = analyze_with_single_openai_call(keyframes, spatial, action)
+            if res.get("vlmUsed"):
+                _localize_alert_boxes_with_vlm(video_path, res["alerts"], res["incidentWindows"])
+            return res
         return _local_fallback(candidates, keyframes, spatial, action)
 
     n_chunks = min(6, max(2, int(math.ceil(dur / chunk_threshold_sec))))
@@ -694,6 +817,8 @@ def analyze_video_with_vlm(
         safety_flags.extend(ins.get("safety_flags", [])[:2])
 
     all_alerts, all_windows = _deduplicate_alerts(all_alerts, all_windows, gap_sec=6.0)
+    if use_openai and any_vlm and all_alerts:
+        _localize_alert_boxes_with_vlm(video_path, all_alerts, all_windows)
     kpi = spatial["kpi"]
     peak_w = kpi["peakWindow"]
 

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-17
+
+### Added
+- Live canvas overlay in `VideoFeed` rendering interpolated all-people bounding boxes (`green` for bystanders, alert-severity color for involved participants) and an active `INCIDENT FOCUS` reticle with `Boxes` and `Focus` toggles.
+- High-resolution per-frame person tracking (`frameTracks`) in `SpatialTracker` (`imgsz=1280`, `conf=0.14`) with tracker reset per job, occlusion gap bridging, and velocity-adaptive coordinate smoothing.
+- High-detail (`1024x576`, `detail="high"`) `gpt-6-luna` `incidentBox` localization per confirmed alert (`_localize_alert_boxes_with_vlm`) mapped onto tracked participants in `PipelineOrchestrator._refine_incident_focus`.
+
+### Changed
+- Updated `backend/chatbot.py` and `SafetyChatbot.tsx` for cleaner conversational safety answers, question-matched event prioritization, and interactive timestamp navigation.
+- Updated `VideoFeed` aspect-ratio mapping (`object-contain`) and added live `.env` reload in `vlm_analyzer.py`.
+
 ## [1.2.1] - 2026-12-11
 
 ### Added

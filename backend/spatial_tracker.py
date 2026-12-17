@@ -11,6 +11,191 @@ import cv2
 import numpy as np
 
 
+def _tight_roi(
+    boxes: list[tuple[float, float, float, float]],
+    width: int,
+    height: int,
+    pad_ratio: float = 0.10,
+    min_frac: float = 0.12,
+) -> tuple[float, float, float, float]:
+    """Compute a tight normalized [x1, y1, x2, y2] box preserving natural incident aspect ratio."""
+    w_safe = max(1, width)
+    h_safe = max(1, height)
+    x1 = min(b[0] for b in boxes) / w_safe
+    y1 = min(b[1] for b in boxes) / h_safe
+    x2 = max(b[2] for b in boxes) / w_safe
+    y2 = max(b[3] for b in boxes) / h_safe
+
+    bw = max(min_frac, (x2 - x1) * (1.0 + 2.0 * pad_ratio))
+    bh = max(min_frac, (y2 - y1) * (1.0 + 2.0 * pad_ratio))
+    bw = min(1.0, bw)
+    bh = min(1.0, bh)
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+
+    nx1 = max(0.0, min(1.0 - bw, cx - bw / 2.0))
+    ny1 = max(0.0, min(1.0 - bh, cy - bh / 2.0))
+    return (round(nx1, 3), round(ny1, 3), round(min(1.0, nx1 + bw), 3), round(min(1.0, ny1 + bh), 3))
+
+
+def _select_incident_boxes(
+    strike_boxes: list[tuple[float, float, float, float]],
+    down_boxes: list[tuple[float, float, float, float]],
+    rush_boxes: list[tuple[float, float, float, float]],
+    encircle_boxes: list[tuple[float, float, float, float]],
+    cluster_boxes: list[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float]]:
+    """Union active high-signal cue boxes and pick the dominant spatial component."""
+    primary = strike_boxes + down_boxes + rush_boxes + encircle_boxes
+    pool = primary if primary else cluster_boxes
+    if not pool:
+        return []
+
+    # Deduplicate near-identical box tuples while preserving order
+    unique: list[tuple[float, float, float, float]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for b in pool:
+        key = (int(round(b[0])), int(round(b[1])), int(round(b[2])), int(round(b[3])))
+        if key not in seen:
+            seen.add(key)
+            unique.append(b)
+    if len(unique) <= 1:
+        return unique
+
+    # Partition into connected spatial components so opposite-side events don't merge into a full-frame box
+    n = len(unique)
+    centers = [((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0) for b in unique]
+    heights = [max(20.0, b[3] - b[1]) for b in unique]
+    visited = [False] * n
+    components: list[list[int]] = []
+    for i in range(n):
+        if visited[i]:
+            continue
+        stack = [i]
+        visited[i] = True
+        comp: list[int] = []
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for j in range(n):
+                if visited[j]:
+                    continue
+                dist = math.hypot(centers[cur][0] - centers[j][0], centers[cur][1] - centers[j][1])
+                if dist <= 1.35 * max(heights[cur], heights[j]):
+                    visited[j] = True
+                    stack.append(j)
+        components.append(comp)
+
+    best_comp = max(
+        components,
+        key=lambda comp: (
+            len(comp),
+            sum((unique[idx][2] - unique[idx][0]) * (unique[idx][3] - unique[idx][1]) for idx in comp),
+        ),
+    )
+    return [unique[idx] for idx in best_comp]
+
+
+def _postprocess_frame_tracks(
+    raw_samples: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Filter 1-frame flickers, bridge brief occlusion gaps, and smooth box trajectories."""
+    if not raw_samples:
+        return []
+
+    n_samples = len(raw_samples)
+    # 1. Count appearances and peak confidence per track ID to drop isolated false positives
+    track_counts: dict[int, int] = defaultdict(int)
+    track_max_conf: dict[int, float] = defaultdict(float)
+    for sample in raw_samples:
+        for tid, _x1, _y1, _x2, _y2, _role, conf in sample["items"]:
+            track_counts[tid] += 1
+            if conf > track_max_conf[tid]:
+                track_max_conf[tid] = conf
+
+    valid_ids = {
+        tid
+        for tid, cnt in track_counts.items()
+        if n_samples < 4 or cnt >= 3 or track_max_conf[tid] >= 0.30
+    }
+
+    # 2. Index per-track observations by sample index for gap bridging & smoothing
+    per_track: dict[int, list[tuple[int, float, float, float, float, int]]] = defaultdict(list)
+    for s_idx, sample in enumerate(raw_samples):
+        for tid, x1, y1, x2, y2, role, _conf in sample["items"]:
+            if tid in valid_ids:
+                per_track[tid].append((s_idx, x1, y1, x2, y2, role))
+
+    # 3. Bridge gaps <= 0.55s (up to 5 missing samples) and apply velocity-aware bidirectional smoothing
+    frame_boxes: list[list[list[Any]]] = [[] for _ in range(n_samples)]
+    for tid, obs in per_track.items():
+        if not obs:
+            continue
+        filled: list[tuple[int, float, float, float, float, int]] = [obs[0]]
+        for cur in obs[1:]:
+            prev = filled[-1]
+            gap_idx = cur[0] - prev[0]
+            gap_t = raw_samples[cur[0]]["t"] - raw_samples[prev[0]]["t"]
+            if 1 < gap_idx <= 5 and gap_t <= 0.55:
+                for step_i in range(1, gap_idx):
+                    frac = step_i / gap_idx
+                    filled.append(
+                        (
+                            prev[0] + step_i,
+                            prev[1] + (cur[1] - prev[1]) * frac,
+                            prev[2] + (cur[2] - prev[2]) * frac,
+                            prev[3] + (cur[3] - prev[3]) * frac,
+                            prev[4] + (cur[4] - prev[4]) * frac,
+                            1 if (prev[5] or cur[5]) else 0,
+                        )
+                    )
+            filled.append(cur)
+
+        # Velocity-adaptive smoothing across contiguous segments
+        smoothed_coords: list[tuple[float, float, float, float]] = []
+        for k, entry in enumerate(filled):
+            _, x1, y1, x2, y2, _ = entry
+            if k == 0 or (entry[0] - filled[k - 1][0]) > 1:
+                smoothed_coords.append((x1, y1, x2, y2))
+                continue
+            px1, py1, px2, py2 = smoothed_coords[-1]
+            cx_prev, cy_prev = (px1 + px2) * 0.5, (py1 + py2) * 0.5
+            cx_cur, cy_cur = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+            h_cur = max(0.02, y2 - y1)
+            move_norm = math.hypot(cx_cur - cx_prev, cy_cur - cy_prev) / h_cur
+            # Low alpha when standing still (eliminates jitter); high alpha when moving fast (low lag)
+            alpha = 0.85 if move_norm >= 0.14 else 0.45
+            smoothed_coords.append(
+                (
+                    px1 + alpha * (x1 - px1),
+                    py1 + alpha * (y1 - py1),
+                    px2 + alpha * (x2 - px2),
+                    py2 + alpha * (y2 - py2),
+                )
+            )
+
+        for entry, (sx1, sy1, sx2, sy2) in zip(filled, smoothed_coords):
+            s_idx = entry[0]
+            role = entry[5]
+            frame_boxes[s_idx].append(
+                [
+                    int(tid),
+                    round(float(max(0.0, min(1.0, sx1))), 3),
+                    round(float(max(0.0, min(1.0, sy1))), 3),
+                    round(float(max(0.0, min(1.0, sx2))), 3),
+                    round(float(max(0.0, min(1.0, sy2))), 3),
+                    int(role),
+                ]
+            )
+
+    # 4. Assemble final compact frameTracks (all people start with role=0 green bystander)
+    tracks_out: list[dict[str, Any]] = []
+    for s_idx, sample in enumerate(raw_samples):
+        boxes_at_t = sorted(frame_boxes[s_idx], key=lambda b: b[0])
+        tracks_out.append({"t": round(float(sample["t"]), 2), "boxes": boxes_at_t})
+    return tracks_out
+
+
 def _normalize_roi(
     boxes: list[tuple[float, float, float, float]],
     width: int,
@@ -97,13 +282,13 @@ def _detect_pose_signals(
                 continue
             if kp[sh_idx][2] >= 0.35:
                 sx, sy = float(kp[sh_idx][0]), float(kp[sh_idx][1])
-                # Raised wrist at/above shoulder or extended arm strike
-                if w_cur[1] <= sy + 0.04 * bh or math.hypot(w_cur[0] - sx, w_cur[1] - sy) > 0.42 * bh:
+                # High raised wrist clearly above shoulder (avoid static arm-swing / hand-holding false positives)
+                if w_cur[1] <= sy - 0.05 * bh:
                     aggressive = True
                     break
             if w_prev is not None and dt > 0:
                 speed = math.hypot(w_cur[0] - w_prev[0], w_cur[1] - w_prev[1]) / dt
-                if speed > 1.25 * bh:
+                if speed > 1.05 * bh:
                     aggressive = True
                     break
 
@@ -268,6 +453,10 @@ class SpatialTracker:
         sample_fps: float = 10.0,
         progress_cb: Optional[Callable[[int, str], None]] = None,
     ) -> dict[str, Any]:
+        # Reset YOLO/ByteTrack state so IDs and Kalman filters never leak across jobs
+        if getattr(self.model, "predictor", None) is not None:
+            self.model.predictor = None
+
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise RuntimeError(f"Could not open video: {video_path}")
@@ -285,6 +474,7 @@ class SpatialTracker:
         per_second_counts: dict[int, list[int]] = defaultdict(list)
         per_second_energy: dict[int, list[float]] = defaultdict(list)
         per_second_rois: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+        raw_track_samples: list[dict[str, Any]] = []
         track_times: dict[int, list[float]] = defaultdict(list)
         cluster_events: list[dict[str, Any]] = []
         pose_events: list[dict[str, Any]] = []
@@ -317,32 +507,40 @@ class SpatialTracker:
 
                 # Motion energy
                 gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (320, 180))
+                motion_mask: Optional[np.ndarray] = None
                 if prev_gray is not None:
                     diff = cv2.absdiff(gray, prev_gray)
-                    energy = float(np.mean(diff > 20))
+                    motion_mask = (diff > 20).astype(np.float32)
+                    energy = float(np.mean(motion_mask))
                     per_second_energy[sec].append(energy)
                 prev_gray = gray
 
-                # YOLOv8n + ByteTrack (class 0 = person) at higher resolution for small/occluded people
+                # YOLOv8n + ByteTrack (class 0 = person) at higher resolution for small/seated/occluded people
                 results = self.model.track(
                     frame,
                     persist=True,
                     tracker="bytetrack.yaml",
                     classes=[0],
-                    conf=0.20,
+                    conf=0.14,
                     iou=0.55,
-                    imgsz=960,
+                    imgsz=1280,
                     half=(self.device == "cuda"),
                     device=self.device,
                     verbose=False,
                 )
 
                 boxes_xyxy: list[tuple[float, float, float, float]] = []
+                box_confs: list[float] = []
                 ids: list[int] = []
                 kpts_data: Optional[np.ndarray] = None
                 if results and results[0].boxes is not None:
                     boxes = results[0].boxes
                     xyxy = boxes.xyxy.cpu().numpy()
+                    confs = (
+                        boxes.conf.cpu().tolist()
+                        if boxes.conf is not None
+                        else [0.5] * len(xyxy)
+                    )
                     ids = (
                         boxes.id.int().cpu().tolist()
                         if boxes.id is not None
@@ -350,9 +548,10 @@ class SpatialTracker:
                     )
                     if getattr(results[0], "keypoints", None) is not None and results[0].keypoints.data is not None:
                         kpts_data = results[0].keypoints.data.cpu().numpy()
-                    for box, tid in zip(xyxy, ids):
+                    for box, tid, bconf in zip(xyxy, ids, confs):
                         x1, y1, x2, y2 = map(float, box)
                         boxes_xyxy.append((x1, y1, x2, y2))
+                        box_confs.append(float(bconf))
                         track_times[int(tid)].append(t)
 
                         # Accumulate foot/lower-center point into heatmap
@@ -392,16 +591,27 @@ class SpatialTracker:
                                 cluster_boxes.append(boxes_xyxy[i])
                                 cluster_boxes.append(boxes_xyxy[j])
 
-                roi_boxes = (
-                    strike_boxes
-                    or down_boxes
-                    or rush_boxes
-                    or encircle_boxes
-                    or cluster_boxes
-                    or boxes_xyxy
+                incident_boxes = _select_incident_boxes(
+                    strike_boxes, down_boxes, rush_boxes, encircle_boxes, cluster_boxes
                 )
+                roi_boxes = incident_boxes or boxes_xyxy
                 if roi_boxes:
                     per_second_rois[sec].append(_normalize_roi(roi_boxes, width, height))
+
+                w_safe, h_safe = max(1, width), max(1, height)
+                sample_items = [
+                    (
+                        int(tid),
+                        b[0] / w_safe,
+                        b[1] / h_safe,
+                        b[2] / w_safe,
+                        b[3] / h_safe,
+                        0,
+                        bconf,
+                    )
+                    for b, tid, bconf in zip(boxes_xyxy, ids, box_confs)
+                ]
+                raw_track_samples.append({"t": t, "items": sample_items})
 
                 if close_pairs >= 1:
                     if active_cluster_start is None:
@@ -570,6 +780,8 @@ class SpatialTracker:
             if rois
         }
 
+        frame_tracks = _postprocess_frame_tracks(raw_track_samples)
+
         return {
             "fps": round(src_fps, 2),
             "duration": round(duration, 2),
@@ -580,6 +792,7 @@ class SpatialTracker:
             "poseEvents": pose_events,
             "trackEvents": track_events,
             "roiBySec": roi_by_sec,
+            "frameTracks": frame_tracks,
             "motionPeaks": motion_peaks,
             "events": events,
             "kpi": {

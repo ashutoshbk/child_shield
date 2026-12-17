@@ -113,12 +113,14 @@ class PipelineOrchestrator:
                     stderr=subprocess.DEVNULL,
                 )
 
+            analysis_video = playable_mp4 if playable_mp4.is_file() else video_path
+
             # Stage 1B: Spatial tracking (YOLOv8n + ByteTrack)
             self._emit_progress(job_id, "RUNNING", 5, "Waiting for GPU lock...")
             with self._gpu_lock:
                 self._emit_progress(job_id, "RUNNING", 10, "Running YOLOv8n + ByteTrack...")
                 spatial = self._get_spatial().analyze(
-                    video_path,
+                    analysis_video,
                     heatmap_path,
                     sample_fps=10.0,
                     progress_cb=lambda pct, msg: self._emit_progress(
@@ -134,7 +136,7 @@ class PipelineOrchestrator:
                 else:
                     # Stage 1A: VideoMAE-S
                     self._emit_progress(job_id, "RUNNING", 50, "Running VideoMAE-S action scoring...")
-                    action = self._get_action().analyze(video_path, on_threshold=0.45)
+                    action = self._get_action().analyze(analysis_video, on_threshold=0.45)
                     candidates = self._merge_candidates(action, spatial)
 
             # Stage 2: Extract distinct 2x2 temporal+zoom strips & analyze (chunked for >3m clips)
@@ -142,7 +144,7 @@ class PipelineOrchestrator:
             if thumbs_dir.exists():
                 shutil.rmtree(thumbs_dir, ignore_errors=True)
             vlm = analyze_video_with_vlm(
-                video_path,
+                analysis_video,
                 candidates,
                 thumbs_dir,
                 spatial,
@@ -232,6 +234,7 @@ class PipelineOrchestrator:
                         "source": "videomae",
                         "detail_order": 0,
                         "zone": "Primary view",
+                        **({"roi": ev["roi"]} if ev.get("roi") else {}),
                     }
                 )
                 sample_t = ev_start + 1.5
@@ -248,6 +251,7 @@ class PipelineOrchestrator:
                                 "source": "videomae_detail",
                                 "detail_order": detail_idx,
                                 "zone": "Primary view",
+                                **({"roi": ev["roi"]} if ev.get("roi") else {}),
                             }
                         )
                         detail_idx += 1
@@ -262,6 +266,7 @@ class PipelineOrchestrator:
                         "source": "videomae",
                         "detail_order": 0,
                         "zone": "Primary view",
+                        **({"roi": ev["roi"]} if ev.get("roi") else {}),
                     }
                 )
         # Add close-call VideoMAE peak if no formal alert fired
@@ -371,6 +376,129 @@ class PipelineOrchestrator:
         return candidates
 
     @staticmethod
+    def _box_matches_roi(box: list[Any], roi: list[float]) -> bool:
+        """Return True if a tracked person box overlaps significantly with or is centered inside roi."""
+        bx1, by1, bx2, by2 = float(box[1]), float(box[2]), float(box[3]), float(box[4])
+        rx1, ry1, rx2, ry2 = float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3])
+        cx, cy = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
+        if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+            return True
+        ix1, iy1 = max(bx1, rx1), max(by1, ry1)
+        ix2, iy2 = min(bx2, rx2), min(by2, ry2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            return False
+        inter = (ix2 - ix1) * (iy2 - iy1)
+        b_area = max(1e-5, (bx2 - bx1) * (by2 - by1))
+        return (inter / b_area) >= 0.45
+
+    @staticmethod
+    def _tight_norm_union(boxes: list[list[Any]], pad_ratio: float = 0.10, min_frac: float = 0.14) -> list[float]:
+        """Compute tight padded normalized [x1, y1, x2, y2] around a list of [id, x1, y1, x2, y2, role] boxes."""
+        x1 = min(float(b[1]) for b in boxes)
+        y1 = min(float(b[2]) for b in boxes)
+        x2 = max(float(b[3]) for b in boxes)
+        y2 = max(float(b[4]) for b in boxes)
+        bw = min(1.0, max(min_frac, (x2 - x1) * (1.0 + 2.0 * pad_ratio)))
+        bh = min(1.0, max(min_frac, (y2 - y1) * (1.0 + 2.0 * pad_ratio)))
+        cx = (x1 + x2) * 0.5
+        cy = (y1 + y2) * 0.5
+        nx1 = max(0.0, min(1.0 - bw, cx - bw * 0.5))
+        ny1 = max(0.0, min(1.0 - bh, cy - bh * 0.5))
+        return [round(nx1, 3), round(ny1, 3), round(min(1.0, nx1 + bw), 3), round(min(1.0, ny1 + bh), 3)]
+
+    @classmethod
+    def _refine_incident_focus(
+        cls,
+        frame_tracks: list[dict[str, Any]],
+        incident_windows: list[dict[str, Any]],
+        alerts: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Map gpt-6-luna incidentBox ROIs onto tracked people, keeping bystanders green (role=0)."""
+        tracks = [
+            {
+                "t": item["t"],
+                "boxes": [[int(b[0]), float(b[1]), float(b[2]), float(b[3]), float(b[4]), 0] for b in item.get("boxes", [])],
+            }
+            for item in frame_tracks
+        ]
+        windows = [dict(w) for w in incident_windows]
+        if not tracks or not windows:
+            return tracks, windows
+
+        sev_rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+        ordered_windows = sorted(
+            windows,
+            key=lambda w: (
+                sev_rank.get(str(w.get("severity", "LOW")).upper(), 0),
+                -(float(w["end"]) - float(w["start"])),
+            ),
+        )
+
+        for win in ordered_windows:
+            w_start = float(win["start"])
+            w_end = float(win["end"])
+            win_alerts = [
+                a for a in alerts if (w_start - 1.0) <= float(a["t"]) <= (w_end + 1.0)
+            ]
+
+            vlm_roi: Optional[list[float]] = win.get("roi")
+            if not vlm_roi:
+                for a in win_alerts:
+                    if a.get("roi"):
+                        vlm_roi = list(a["roi"])
+                        break
+            if not vlm_roi or len(vlm_roi) != 4:
+                continue
+
+            win["roi"] = [round(float(v), 3) for v in vlm_roi]
+            seed_times = [float(a["t"]) for a in win_alerts if a.get("roi")] or [(w_start + w_end) * 0.5]
+            locked_ids: set[int] = set()
+            for st in seed_times:
+                for tr in tracks:
+                    if abs(float(tr["t"]) - st) <= 0.55:
+                        for box in tr["boxes"]:
+                            if cls._box_matches_roi(box, vlm_roi):
+                                locked_ids.add(int(box[0]))
+
+            vcx = (float(vlm_roi[0]) + float(vlm_roi[2])) * 0.5
+            vcy = (float(vlm_roi[1]) + float(vlm_roi[3])) * 0.5
+            prev_focus: list[float] | None = None
+
+            for tr in tracks:
+                t_val = float(tr["t"])
+                if not (w_start - 0.1 <= t_val <= w_end + 0.1):
+                    continue
+                for b in tr["boxes"]:
+                    b[5] = 0
+                matched_boxes: list[list[Any]] = []
+                for box in tr["boxes"]:
+                    tid = int(box[0])
+                    bcx = (float(box[1]) + float(box[3])) * 0.5
+                    bcy = (float(box[2]) + float(box[4])) * 0.5
+                    near_vlm = ((bcx - vcx) ** 2 + (bcy - vcy) ** 2) ** 0.5 <= 0.28
+                    if (tid in locked_ids and near_vlm) or (not locked_ids and cls._box_matches_roi(box, vlm_roi)):
+                        box[5] = 1
+                        matched_boxes.append(box)
+
+                raw_focus = (
+                    cls._tight_norm_union(matched_boxes, pad_ratio=0.05, min_frac=0.10)
+                    if matched_boxes
+                    else list(vlm_roi)
+                )
+                if prev_focus is not None:
+                    alpha = 0.60
+                    smooth = [
+                        round(prev_focus[k] + alpha * (raw_focus[k] - prev_focus[k]), 3)
+                        for k in range(4)
+                    ]
+                else:
+                    smooth = [round(float(v), 3) for v in raw_focus]
+                prev_focus = smooth
+                tr["focus"] = smooth
+
+        return tracks, windows
+
+    @staticmethod
     def _build_camex_payload(
         job_id: str,
         feed_id: str,
@@ -387,9 +515,15 @@ class PipelineOrchestrator:
                 "headline": a["headline"],
                 "description": a["description"],
                 "thumb": f"/media/{job_id}/thumbs/{a['thumb_name']}",
+                **({"roi": a["roi"]} if a.get("roi") else {}),
             }
             for a in vlm["alerts"]
         ]
+        refined_tracks, refined_windows = PipelineOrchestrator._refine_incident_focus(
+            spatial.get("frameTracks", []),
+            vlm["incidentWindows"],
+            alerts,
+        )
         kpi = dict(spatial["kpi"])
         kpi["incidentCount"] = len(alerts)
 
@@ -402,9 +536,10 @@ class PipelineOrchestrator:
             "duration": spatial["duration"],
             "width": spatial["width"],
             "height": spatial["height"],
-            "incidentWindows": vlm["incidentWindows"],
+            "incidentWindows": refined_windows,
             "alerts": alerts,
             "occupancy": spatial["occupancy"],
+            "frameTracks": refined_tracks,
             "events": spatial["events"],
             "kpi": kpi,
             "insights": vlm["insights"],
