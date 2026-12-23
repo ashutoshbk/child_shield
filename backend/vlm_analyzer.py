@@ -393,6 +393,170 @@ def _deduplicate_alerts(
     return kept_alerts, kept_windows
 
 
+_FIGHT_KEYWORDS = (
+    "fight", "brawl", "scuffle", "grappl", "punch", "hit", "kick", "shove", "push",
+    "grab", "collar", "headlock", "strike", "bully", "corner", "surround", "pin",
+    "standoff", "confront", "altercation", "physical contact", "person down", "knocked",
+    "fallen", "violence", "no physical fight", "no violent",
+)
+_NON_FIGHT_NOISE = (
+    "occupancy", "averaged", "average", "peak window", "transit", "lingering",
+    "loiter", "congestion", "flow across", "person-seconds", "surge", "walking",
+    "walked", "calmly",
+)
+
+
+def _build_fight_findings_from_alerts(alerts: list[dict[str, Any]]) -> list[str]:
+    """Generate fight- and altercation-only key findings from alerts (excluding walking/crowd surges)."""
+    fight_alerts = [
+        a for a in alerts if str(a.get("category", "")).upper() != "CROWD_SURGE"
+    ]
+    if not fight_alerts:
+        return ["No physical fights or violent altercations were detected in this video."]
+
+    out: list[str] = []
+    for a in fight_alerts[:5]:
+        t_val = float(a.get("t", 0.0))
+        mm = int(t_val // 60)
+        ss = int(t_val % 60)
+        sev = str(a.get("severity", "MEDIUM")).upper()
+        zone = str(a.get("zone", "Primary view")).strip()
+        headline = str(a.get("headline", "Safety Incident")).strip()
+        desc = str(a.get("description", "")).strip()
+        # Keep concise factual summary without generic verification boilerplate
+        short_desc = desc.replace("Requires human verification.", "").strip(" .;")
+        if short_desc and len(short_desc) <= 150:
+            out.append(f"{mm:02d}:{ss:02d} ({sev}, {zone}) — {headline}: {short_desc}.")
+        else:
+            out.append(f"{mm:02d}:{ss:02d} ({sev}, {zone}) — {headline}.")
+    return out
+
+
+def _filter_fight_findings(
+    raw_findings: list[str],
+    alerts: list[dict[str, Any]],
+) -> list[str]:
+    """Keep only fight/altercation findings and strip occupancy, walking, or general crowd bullets."""
+    kept: list[str] = []
+    for item in raw_findings or []:
+        text = str(item).strip()
+        if not text:
+            continue
+        low = text.lower()
+        if low.startswith(("occupancy", "peak occupancy", "overall occupancy", "the peak was")):
+            continue
+        has_fight = any(k in low for k in _FIGHT_KEYWORDS)
+        has_noise = any(k in low for k in _NON_FIGHT_NOISE)
+        if has_fight and not has_noise:
+            kept.append(text)
+        elif has_fight and any(
+            strong in low
+            for strong in ("fight", "grappl", "punch", "shove", "grab", "bully", "altercation", "confront", "headlock")
+        ):
+            kept.append(text)
+
+    if kept:
+        return list(dict.fromkeys(kept))[:5]
+    return _build_fight_findings_from_alerts(alerts)
+
+
+def _build_dynamic_operational_insights(
+    spatial: dict[str, Any],
+    action: dict[str, Any],
+    alerts: list[dict[str, Any]],
+) -> list[str]:
+    """Synthesize clip-specific operational recommendations from tracking and alert telemetry."""
+    kpi = spatial["kpi"]
+    peak_w = kpi["peakWindow"]
+    insights: list[str] = [
+        (
+            f"Prioritize staff supervision around {peak_w['start']:.1f}-{peak_w['end']:.1f}s, "
+            f"when occupancy averaged {peak_w['avg']} and peaked at {kpi['peakOccupancy']} people."
+        )
+    ]
+
+    fight_alerts = [a for a in alerts if str(a.get("category", "")).upper() != "CROWD_SURGE"]
+    if fight_alerts:
+        zones = list(dict.fromkeys(str(a.get("zone", "Primary view")) for a in fight_alerts))
+        times = ", ".join(f"{float(a['t']):.1f}s" for a in fight_alerts[:4])
+        insights.append(
+            f"Inspect {', '.join(zones[:3])} footage closely around {times} to verify participant roles "
+            "and follow up separately with involved individuals and nearby witnesses."
+        )
+
+    lingering = int(kpi.get("lingeringTracks", 0) or 0)
+    transit = int(kpi.get("transitTracks", 0) or 0)
+    if lingering > transit and lingering > 0:
+        insights.append(
+            f"Lingering tracks ({lingering}) exceeded transit tracks ({transit}); "
+            "address static gathering points and check sightlines where stationary groups cluster."
+        )
+    elif transit > 0:
+        insights.append(
+            f"Traffic was predominantly transient ({transit} transit vs {lingering} lingering tracks); "
+            "monitor transition corridors during peak movement bursts."
+        )
+
+    if not fight_alerts and float(action.get("topScore", 0.0)) > 0:
+        insights.append(
+            f"Automated motion intensity stayed below escalation thresholds (top score {float(action.get('topScore', 0.0)):.2f}); "
+            "continue routine perimeter monitoring."
+        )
+    return insights[:4]
+
+
+def _build_dynamic_data_caveats(
+    spatial: dict[str, Any],
+    action: dict[str, Any],
+    alerts: list[dict[str, Any]],
+    *,
+    vlm_used: bool,
+    model_caveat: str = "",
+) -> str:
+    """Return VLM-observed caveats or synthesize clip-specific CV/stream caveats dynamically."""
+    cleaned = str(model_caveat or "").strip()
+    if cleaned:
+        return cleaned
+
+    kpi = spatial["kpi"]
+    dur = float(spatial.get("duration", 0.0) or 0.0)
+    w = int(spatial.get("width", 0) or 0)
+    h = int(spatial.get("height", 0) or 0)
+    fps = float(spatial.get("fps", 0.0) or 0.0)
+    peak_occ = int(kpi.get("peakOccupancy", 0) or 0)
+    avg_occ = float(kpi.get("avgOccupancy", 0.0) or 0.0)
+    top_score = float(action.get("topScore", 0.0) or 0.0)
+
+    spec_parts = []
+    if w > 0 and h > 0:
+        spec_parts.append(f"{w}x{h}")
+    if fps > 0:
+        spec_parts.append(f"{fps:.1f} fps")
+    spec_str = f" ({', '.join(spec_parts)})" if spec_parts else ""
+
+    factors: list[str] = []
+    if peak_occ >= 12 or avg_occ >= 8:
+        factors.append(
+            f"overlapping groups at up to {peak_occ} concurrent people can cause partial occlusion and undercounting"
+        )
+    else:
+        factors.append(
+            f"tracking across {kpi.get('uniquePeople', 0)} detected tracks over {dur:.1f}s may miss distant or edge-of-frame movement"
+        )
+    if w and w < 960:
+        factors.append(f"moderate stream resolution ({w}x{h}) limits fine hand/facial detail")
+
+    engine_note = (
+        f"Vision reasoning and {len(alerts)} flagged event(s)"
+        if vlm_used
+        else f"Automated YOLO/VideoMAE scoring (peak score {top_score:.2f}) without VLM scene review"
+    )
+    return (
+        f"Metrics from this {dur:.1f}s clip{spec_str} are computer-vision estimates: "
+        f"{'; '.join(factors)}. {engine_note} should be treated as relative operational indicators requiring human verification."
+    )
+
+
 def _local_fallback(
     candidates: list[dict[str, Any]],
     keyframes: list[dict[str, Any]],
@@ -452,6 +616,7 @@ def _local_fallback(
             }
         )
 
+    fight_alerts = [a for a in alerts if str(a.get("category", "")).upper() != "CROWD_SURGE"]
     insights = {
         "headline": (
             f"Over the {dur:.1f}s clip, occupancy averaged {kpi['avgOccupancy']} people "
@@ -465,23 +630,13 @@ def _local_fallback(
             f"peaking during {peak_w['start']:.1f}-{peak_w['end']:.1f}s. "
             f"Peak VideoMAE action score reached {action.get('topScore', 0):.2f}."
         ),
-        "key_findings": [
-            f"Occupancy averaged {kpi['avgOccupancy']} (min {kpi['minOccupancy']}, max {kpi['peakOccupancy']}).",
-            f"Detected {kpi['clusterEvents']} tight person-proximity cluster(s) and {kpi['surgeEvents']} relative occupancy surge(s).",
-            f"Flagged {len(alerts)} incident alert(s) for staff review.",
-        ],
-        "operational_insights": [
-            f"Peak supervision window occurred at {peak_w['start']:.1f}-{peak_w['end']:.1f}s (avg {peak_w['avg']} people).",
-            "Review the spatial heatmap to identify high-dwell bottlenecks in this camera view.",
-        ],
+        "key_findings": _build_fight_findings_from_alerts(fight_alerts),
+        "operational_insights": _build_dynamic_operational_insights(spatial, action, alerts),
         "safety_flags": [
             f"{a['severity']}: {a['headline']} at {a['t']:.1f}s ({a['zone']})." for a in alerts
         ]
         or ["No physical altercations confirmed during this interval."],
-        "data_caveats": (
-            "Counts and action scores are computer-vision estimates and should be treated as "
-            "operational indicators requiring human verification."
-        ),
+        "data_caveats": _build_dynamic_data_caveats(spatial, action, alerts, vlm_used=False),
     }
 
     return {
@@ -513,6 +668,10 @@ def analyze_with_single_openai_call(
         client = OpenAI(api_key=api_key)
         kpi = spatial["kpi"]
         dur = spatial["duration"]
+        w = int(spatial.get("width", 0) or 0)
+        h = int(spatial.get("height", 0) or 0)
+        fps = float(spatial.get("fps", 0.0) or 0.0)
+        stream_info = f"Stream: {w}x{h} @ {fps:.1f} fps. " if w and h else ""
 
         frame_lines = "\n".join(
             (
@@ -540,7 +699,7 @@ def analyze_with_single_openai_call(
             "  - Top-Left (`FULL`): Full camera view at `t` with a cyan box marking the active/crowded zone.\n"
             "  - Top-Right (`ZOOM -0.4s`), Bottom-Left (`ZOOM 0.0s`), Bottom-Right (`ZOOM +0.4s`): Zoomed-in 0.8s motion sequence of that active zone.\n"
             "Use the 3 zoomed frames together to spot punching, grabbing, headlocking, shoving, pushing against walls, or falls, and distinguish real aggression from calm walking or friendly play.\n"
-            f"Clip duration: {dur:.1f}s. Unique people tracked: {kpi['uniquePeople']} "
+            f"{stream_info}Clip duration: {dur:.1f}s. Unique people tracked: {kpi['uniquePeople']} "
             f"(transit: {kpi['transitTracks']}, lingering: {kpi['lingeringTracks']}). "
             f"Occupancy avg={kpi['avgOccupancy']}, min={kpi['minOccupancy']}, peak={kpi['peakOccupancy']} "
             f"(peak window {kpi['peakWindow']['start']:.0f}-{kpi['peakWindow']['end']:.1f}s).\n"
@@ -569,9 +728,10 @@ def analyze_with_single_openai_call(
             '  "insights": {\n'
             '    "headline": "1 detailed summary sentence with peak count and time window",\n'
             '    "what_happened": "3-4 factual sentences citing exact 5-second occupancy windows and incident progression",\n'
-            '    "key_findings": ["bullet 1 with numbers", "bullet 2 with numbers", "bullet 3 with numbers"],\n'
-            '    "operational_insights": ["actionable recommendation 1", "actionable recommendation 2"],\n'
-            '    "safety_flags": ["timestamped flag 1", "timestamped flag 2"]\n'
+            '    "key_findings": ["3-5 concise bullets covering ONLY fights, bullying, physical altercations, shoving, grappling, or cornering with timestamps and zones — NEVER mention occupancy counts, walking/transit traffic, or calm crowds"],\n'
+            '    "operational_insights": ["2-4 clip-specific operational/supervision recommendations citing exact time windows, zones, flow/dwell bottlenecks, and incident verification steps"],\n'
+            '    "safety_flags": ["timestamped flag 1", "timestamped flag 2"],\n'
+            '    "data_caveats": "1-2 sentences describing visual/measurement caveats specific to THIS clip (camera angle, lens distortion, lighting/backlighting, crowd occlusion at peak times, resolution/distance limits) and why counts/flags require human verification"\n'
             "  }\n"
             "}"
         )
@@ -645,13 +805,23 @@ def analyze_with_single_openai_call(
 
         ins = parsed.get("insights", {})
         insights = {
-            "headline": ins.get("headline", f"Session analysis for {dur:.1f}s clip."),
-            "what_happened": ins.get("what_happened", ""),
-            "key_findings": ins.get("key_findings", []),
-            "operational_insights": ins.get("operational_insights", []),
-            "safety_flags": ins.get("safety_flags", []),
-            "data_caveats": (
-                "Counts and incident flags are computer-vision estimates requiring human verification."
+            "headline": ins.get("headline") or f"Session analysis for {dur:.1f}s clip (peak {kpi['peakOccupancy']} people).",
+            "what_happened": ins.get("what_happened") or (
+                f"Observed {kpi['uniquePeople']} tracked people over {dur:.1f}s with occupancy averaging "
+                f"{kpi['avgOccupancy']} and peaking at {kpi['peakOccupancy']} during "
+                f"{kpi['peakWindow']['start']:.1f}-{kpi['peakWindow']['end']:.1f}s."
+            ),
+            "key_findings": _filter_fight_findings(ins.get("key_findings", []), alerts),
+            "operational_insights": ins.get("operational_insights") or _build_dynamic_operational_insights(spatial, action, alerts),
+            "safety_flags": ins.get("safety_flags") or [
+                f"{a['severity']}: {a['headline']} at {a['t']:.1f}s ({a['zone']})." for a in alerts
+            ] or ["No physical altercations confirmed during this interval."],
+            "data_caveats": _build_dynamic_data_caveats(
+                spatial,
+                action,
+                alerts,
+                vlm_used=True,
+                model_caveat=ins.get("data_caveats", ""),
             ),
         }
 
@@ -783,6 +953,7 @@ def analyze_video_with_vlm(
     key_findings: list[str] = []
     op_insights: list[str] = []
     safety_flags: list[str] = []
+    chunk_caveats: list[str] = []
     scene_type = "campus surveillance view"
     any_vlm = False
 
@@ -813,8 +984,10 @@ def analyze_video_with_vlm(
         if ins.get("what_happened"):
             chunk_summaries.append(f"[{c_start:.0f}-{c_end:.0f}s] {ins['what_happened']}")
         key_findings.extend(ins.get("key_findings", [])[:2])
-        op_insights.extend(ins.get("operational_insights", [])[:1])
+        op_insights.extend(ins.get("operational_insights", [])[:2])
         safety_flags.extend(ins.get("safety_flags", [])[:2])
+        if ins.get("data_caveats"):
+            chunk_caveats.append(str(ins["data_caveats"]).strip())
 
     all_alerts, all_windows = _deduplicate_alerts(all_alerts, all_windows, gap_sec=6.0)
     if use_openai and any_vlm and all_alerts:
@@ -832,10 +1005,19 @@ def analyze_video_with_vlm(
                 f"(peak {kpi['peakOccupancy']} at {peak_w['start']:.0f}-{peak_w['end']:.1f}s) with {len(all_alerts)} alert(s)."
             ),
             "what_happened": " ".join(chunk_summaries) if chunk_summaries else f"Analyzed {n_chunks} segments across {dur:.1f}s.",
-            "key_findings": list(dict.fromkeys(key_findings))[:6],
-            "operational_insights": list(dict.fromkeys(op_insights))[:5],
-            "safety_flags": list(dict.fromkeys(safety_flags))[:8] or ["No physical altercations confirmed."],
-            "data_caveats": "Counts and incident flags are computer-vision estimates requiring human verification.",
+            "key_findings": _filter_fight_findings(key_findings, all_alerts),
+            "operational_insights": list(dict.fromkeys(op_insights))[:5]
+            or _build_dynamic_operational_insights(spatial, action, all_alerts),
+            "safety_flags": list(dict.fromkeys(safety_flags))[:8]
+            or [f"{a['severity']}: {a['headline']} at {a['t']:.1f}s ({a['zone']})." for a in all_alerts]
+            or ["No physical altercations confirmed during this interval."],
+            "data_caveats": _build_dynamic_data_caveats(
+                spatial,
+                action,
+                all_alerts,
+                vlm_used=any_vlm,
+                model_caveat=chunk_caveats[0] if chunk_caveats else "",
+            ),
         },
         "vlmUsed": any_vlm,
     }

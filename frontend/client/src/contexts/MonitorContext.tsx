@@ -87,6 +87,7 @@ export interface MonitorData {
     data_caveats: string;
   };
   sceneType: string;
+  vlmUsed?: boolean;
 }
 
 interface MonitorContextValue {
